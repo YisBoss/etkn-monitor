@@ -563,6 +563,7 @@ html[data-theme="light"] .card::after{
     </div>
     </div>
     <div class="card w"><div class="k">测速结果</div><div id="kSp" style="margin-top:6px"></div></div>
+    <div class="card w"><div class="k">链路（RN / 103）<span class="why" style="font-weight:400;font-size:11px;margin-left:8px;opacity:0.8">VPS 负载/内存/RTT + HY2 带宽档位 A/B</span></div><div id="kVps" style="margin-top:6px">-</div></div>
     <div class="card w"><div class="k">系统状态</div><div id="kDiag" style="margin-top:6px">-</div></div>
   </div>
 </div>
@@ -668,6 +669,17 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>下载槽位个数<span class="why">同时下载的种子数（写入 qB「最大活动下载数」）</span></label><div class="setbox"><input type="number" id="cfgQSlots" min="1" max="200" style="max-width:120px"><span class="sub">个</span></div></div>
         <div class="setrow"><label>轮换间隔<span class="why">每 N 分钟检查一轮：长时间没速度的让位，空出来的槽补新种子</span></label><div class="setbox"><input type="number" id="cfgQIv" min="1" max="1440" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnQbRun" onclick="qbRunNow()">立即轮换一次</button></div></div>
         <div class="setrow"><label>轮换状态<span class="why">最近一轮结果 / 下一轮时间</span></label><div id="qbStat" class="sub" style="text-align:right">—</div></div>
+        <div class="setgroup" data-g="43" onclick="tglGroup(this)">【链路监控 / 带宽档位】（RN / 103）<span class="tgl">▶</span></div>
+        <div class="setrow"><label>链路监控开关<span class="why">定时 SSH 采集各 VPS 的负载/内存/磁盘/服务/连接数/流量</span></label><label class="switch"><input type="checkbox" id="cfgVOn"><span class="slider"></span></label></div>
+        <div class="setrow"><label>定时 A/B 开关<span class="why">到窗口点自动测一轮档位（200/300/400/500），只测不改</span></label><label class="switch"><input type="checkbox" id="cfgVAb"><span class="slider"></span></label></div>
+        <div class="setrow"><label>允许一键改档<span class="why">关闭时面板只能测、不能写 VPS 配置；写入后变差会自动回滚</span></label><label class="switch"><input type="checkbox" id="cfgVApply"><span class="slider"></span></label></div>
+        <div class="setrow"><label>采集间隔<span class="why">默认 5 分钟</span></label><div class="setbox"><input type="number" id="cfgVIv" min="1" max="1440" style="max-width:110px"><span class="sub">分钟</span></div></div>
+        <div class="setrow"><label>A/B 窗口<span class="why">HH:MM，逗号分隔；命中窗口 ±3 分钟内跑一轮</span></label><input type="text" id="cfgVWin" style="max-width:260px" placeholder="20:30,10:00"></div>
+        <div class="setrow"><label>v4 测速出口<span class="why">NAS 宿主 hy2 客户端的 HTTP 代理（容器视角）</span></label><input type="text" id="cfgVProxy" style="max-width:280px" placeholder="http://172.24.0.1:10809"></div>
+        <div class="setrow"><label>v6 测速出口<span class="why">NAS 宿主 hy2 IPv6 客户端的 HTTP 代理（hy2-client-v6 服务，0.0.0.0:10819）</span></label><input type="text" id="cfgVProxy6" style="max-width:280px" placeholder="http://172.24.0.1:10819"></div>
+        <div class="setrow"><label>测试体积 / 并发<span class="why">单流每次 N MB；并发 M 路</span></label><div class="setbox"><input type="number" id="cfgVMb" min="1" max="100" style="max-width:100px"><span class="sub">MB</span><input type="number" id="cfgVConc" min="1" max="32" style="max-width:90px"><span class="sub">路</span></div></div>
+        <div class="setrow"><label>目标（JSON）<span class="why">kind=hy2 才可改档；密码回传显示 ***，留 *** 表示不改</span></label><textarea id="cfgVTargets" rows="10" style="width:100%;max-width:760px;font-family:ui-monospace,monospace;font-size:12px"></textarea></div>
+        <div class="setrow"><label>保存 / 自检<span class="why">保存后立即采一轮</span></label><div class="setbox"><button class="act" onclick="vpsSaveCfg()">保存链路配置</button><button class="act" onclick="vpsProbeNow()">立即采集</button><span class="sub" id="vpsCfgMsg">—</span></div></div>
         <div class="setgroup" data-g="5" onclick="tglGroup(this)">【hosts】<span class="tgl">▶</span></div>
         <div class="setrow"><label>监控域名<span class="why">支持逗号分隔多个，逐域名监控漂移；解析比对路由器 /etc/hosts，漂移改行+重启 dnsmasq；留空=不监控</span></label><div class="setbox"><input type="text" id="cfgHostsDomain" placeholder="a.com,b.com" style="max-width:260px"><button class="act" id="btnHostsRe" onclick="hostsRecheck()">重新检测 IP</button></div></div>
         <div class="setrow"><label>当前绑定<span class="why">路由器 /etc/hosts 实际绑定 IP（点「重新检测 IP」后刷新）</span></label><div id="hostsIps" style="font-size:12px;opacity:.75;text-align:right">待检测</div></div>
@@ -1060,12 +1072,17 @@ async function patchRebase(){
       const r = await fetch('/api/patch-rebase');
       d = await r.json();
       tries++;
-    } while(d.running && tries<60);
+    } while(d.running && tries<240);
     if(d.ok===true){
       toast('✅ 补丁已自动修复，ETKN 已重启','ok');
       opsStamp('补丁修复', true);
       // 自动触发一次补丁自检刷新状态
       setTimeout(()=>patchCheck(),3000);
+    } else if(d.ok===null || d.ok===undefined){
+      // 修复过程中面板容器被重启会把内存状态清零：这不是失败，以补丁自检为准。
+      toast('修复过程被打断（面板重启），正在按补丁自检复核…','warn');
+      opsStamp('补丁修复', null);
+      setTimeout(()=>patchCheck(),1000);
     } else {
       const msg = String(d.err||d.log||'未知错误').slice(0,120);
       toast('❌ 自动修复失败：'+msg,'bad');
@@ -1129,7 +1146,7 @@ const taskBusy = {};
 /* v2.9.0：手动操作卡左侧——最近一次操作结果+时间（本地会话记忆） */
 function opsStamp(name,ok=true){
   const t=new Date().toTimeString().slice(0,5);
-  const txt=`${ok?'✅':'❌'} ${name} · ${t}`;
+  const txt=(ok===null||ok===undefined)?`⏳ ${name} · ${t}`:`${ok?'✅':'❌'} ${name} · ${t}`;
   document.querySelectorAll('[id^=opsLast]').forEach(el=>{el.textContent=txt;});
   try{localStorage.setItem('em_ops_last',txt);}catch(e){}
 }
@@ -1785,6 +1802,106 @@ async function pollLoop(){try{await refresh();}catch(e){}scheduleNext();}
 /* v2.9.2.11：首屏「测速结果」卡原本永远空白——cfgLoadSpeed() 只在进「任务统计」页
    或手动测速后才被调用，page1 的 kSp 一直没人填。这里补一次首屏加载。 */
 cfgLoadSpeed();
+/* v3.20.0 链路监控（RN / 103）*/
+let _vpsBusy=false;
+function vpsEsc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function vpsLoad(probe){
+  if(_vpsBusy)return; _vpsBusy=true;
+  try{const d=await (await fetch('/api/vps'+(probe?'?probe=1':''),{cache:'no-store'})).json();vpsRender(d);vpsFill(d);}
+  catch(e){const el=document.getElementById('kVps');if(el&&!el.dataset.init)el.innerHTML='<span class="sub">读取失败</span>';}
+  _vpsBusy=false;
+}
+function vpsRender(d){
+  const el=document.getElementById('kVps');if(!el)return;el.dataset.init='1';
+  if(!d||!d.enabled){el.innerHTML='<span class="sub">未开启（设置页 →【链路监控 / 带宽档位】）</span>';return;}
+  const out=[];
+  (d.targets||[]).forEach(t=>{
+    const c=t.cfg||{},n=t.now||{},ab=t.abtest||{};
+    const col=n.ok?'var(--ok)':'var(--bad)';
+    let h='<div style="border-top:1px dashed rgba(128,128,128,.25);padding:5px 0 0 0">'
+      +'<div class="row" style="padding:2px 0"><span><span style="color:'+col+'">●</span> <b>'+vpsEsc(c.name)+'</b> <span class="sub">'+vpsEsc(c.host)+':'+(c.port||22)+'</span></span>'
+      +'<span class="sub">'+(n.ok?('负载'+(n.load1??'-')+' · 内存'+(n.mem_pct??'-')+'% · 磁盘'+(n.disk_pct??'-')+'% · RTT '+(n.rtt_ms??'-')+'ms · 连接'+(n.conns??'-')):'SSH 失败')+'</span></div>'
+      +'<div class="sub" style="padding-left:18px">'+(c.kind==='hy2'?('带宽 '+vpsEsc(n.bw_up||'-')+'↑ / '+vpsEsc(n.bw_down||'-')+'↓'):('服务 '+vpsEsc(n.service_active||'-')))
+      +(n.cycle_total_gb!=null?(' · 本期已用 <b>'+n.cycle_total_gb+'G</b>'+(n.quota_gb?(' / '+n.quota_gb+'G（'+n.used_pct+'%）'):'（无限流量）')+(n.remain_gb!=null?(' · 剩 '+n.remain_gb+'G'):'')):'')
+      +(n.cycle_total_gb!=null?(' <button class="act" onclick="vpsCal(\''+vpsEsc(c.name)+'\')">校准</button>'):'')+'</div>';
+    if(c.kind==='hy2'){
+      const v6=n.ipv6||c.ipv6||'',v6t=t.v6test||{};
+      h+='<div class="sub" style="padding-left:18px">'+(v6?('IPv6 '+vpsEsc(v6)+(n.rtt6_ms!=null?(' · RTT6 '+n.rtt6_ms+'ms'):'')):'IPv6 未检测到')
+        +(v6t&&v6t.ok?(' · <b style="color:var(--ok)">v6 '+v6t.single+' / '+v6t.conc+'</b>'+(v6t.score!=null?('（得分 '+v6t.score+'）'):'')):(v6t&&v6t.err?(' · v6 失败：'+vpsEsc(String(v6t.err).slice(0,40))):''))
+        +(v6?(' <button class="act" onclick="vpsV6(\''+vpsEsc(c.name)+'\')" '+(t.running?'disabled':'')+'>v6 测一轮</button>'):'')
+        +'</div>';
+      const rs=ab.results||[],best=(ab.best||{}).up;
+      if(rs.length){
+        h+='<div style="padding:2px 0 0 18px">'+rs.map(r=>'<span class="sub" style="margin-right:10px">'+(r.up===best?'<b style="color:var(--ok)">★</b>':'')+r.up+'M '+(r.single??'-')+'/'+(r.conc??'-')+'</span>').join('')
+          +'<span class="sub">（'+vpsEsc(ab.window||'')+' 单流/并发 Mbps）</span> <button class="act" onclick="vpsApply(\''+vpsEsc(c.name)+'\','+(best||0)+')" '+((!d.apply_enabled||!best)?'disabled':'')+'>应用 '+(best||'')+'M</button></div>';
+      }
+      h+='<div style="padding:3px 0 4px 18px"><button class="act" onclick="vpsTest(\''+vpsEsc(c.name)+'\')" '+(t.running?'disabled':'')+'>'+(t.running?'测速中…':'测一轮档位')+'</button>'
+        +(ab.ts?('<span class="sub" style="margin-left:8px">上次 '+new Date(ab.ts*1000).toLocaleString('zh-CN',{hour12:false})+'</span>'):'')+'</div>';
+    }
+    out.push(h+'</div>');
+  });
+  el.innerHTML=out.join('')||'<span class="sub">未配置目标（设置页填 JSON）</span>';
+}
+function vpsFill(d){
+  if(!d)return;
+  const set=(id,v)=>{const e=document.getElementById(id);if(e&&document.activeElement!==e)e.value=(v==null?'':v);};
+  const chk=(id,v)=>{const e=document.getElementById(id);if(e)e.checked=!!v;};
+  chk('cfgVOn',d.enabled);chk('cfgVAb',d.abtest_enabled);chk('cfgVApply',d.apply_enabled);
+  set('cfgVIv',d.poll_min);set('cfgVProxy',d.proxy);set('cfgVProxy6',d.proxy_v6);set('cfgVMb',d.test_mb);set('cfgVConc',d.test_conc);
+  set('cfgVWin',(d.windows||[]).join(','));
+  const t=document.getElementById('cfgVTargets');
+  if(t&&document.activeElement!==t&&d.cfg_targets)t.value=JSON.stringify(d.cfg_targets,null,1);
+}
+async function vpsSaveCfg(){
+  const msg=document.getElementById('vpsCfgMsg');let tg=[];
+  try{tg=JSON.parse(document.getElementById('cfgVTargets').value||'[]');}catch(e){msg.textContent='目标 JSON 解析失败：'+e.message;return;}
+  const body={vps_enabled:document.getElementById('cfgVOn').checked,
+    vps_abtest_enabled:document.getElementById('cfgVAb').checked,
+    vps_apply_enabled:document.getElementById('cfgVApply').checked,
+    vps_poll_min:+document.getElementById('cfgVIv').value||5,
+    vps_proxy:document.getElementById('cfgVProxy').value.trim(),
+    vps_proxy_v6:document.getElementById('cfgVProxy6').value.trim(),
+    vps_test_mb:+document.getElementById('cfgVMb').value||10,
+    vps_test_conc:+document.getElementById('cfgVConc').value||8,
+    vps_abtest_windows:(document.getElementById('cfgVWin').value||'').split(',').map(s=>s.trim()).filter(Boolean),
+    vps_targets:tg};
+  msg.textContent='保存中…';
+  const r=await (await fetch('/api/vps/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+  msg.textContent=r.ok?'已保存，正在采集…':('保存失败：'+(r.err||''));
+  if(r.ok){vpsLoad(true);setTimeout(()=>vpsLoad(),5000);}
+}
+async function vpsTest(name){
+  const r=await (await fetch('/api/vps/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:name})})).json();
+  alert(r.ok?r.msg:('失败：'+(r.err||'')));vpsLoad();
+}
+async function vpsApply(name,up){
+  if(!up)return;
+  if(!confirm('把 '+name+' 的 bandwidth.up 改为 '+up+' mbps？\n改完会立刻复测，变差 15% 以上自动回滚。'))return;
+  const r=await (await fetch('/api/vps/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:name,up:up})})).json();
+  alert(r.ok?r.msg:('失败：'+(r.err||'')));vpsLoad();
+}
+async function vpsCal(name){
+  const v=prompt('第 1/2 步：按服务商面板填「本期已用」GB（RN 面板 Bandwidth Used，可留空跳过校准）：');
+  if(v===null)return;
+  if(v.trim()!==''){
+    const r=await (await fetch('/api/vps/calibrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:name,used_gb:parseFloat(v)})})).json();
+    if(!r.ok){alert('校准失败：'+(r.err||''));return;}
+    alert('已校准：面板 '+r.panel_gb+'G − 本机累计 '+r.base_gb+'G = 偏移 '+r.offset_gb+'G');
+  }
+  const q=prompt('第 2/2 步：填套餐总流量 GB（可留空不改）：');
+  if(q!==null&&q.trim()!==''){
+    const r2=await (await fetch('/api/vps/quota',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:name,quota_gb:parseFloat(q)})})).json();
+    if(!r2.ok)alert('配额保存失败：'+(r2.err||''));
+  }
+  vpsLoad(true);
+}
+async function vpsV6(name){
+  const r=await (await fetch('/api/vps/v6test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:name})})).json();
+  alert(r.ok?r.msg:('失败：'+(r.err||'')));setTimeout(()=>vpsLoad(),20000);
+}
+function vpsProbeNow(){vpsLoad(true);setTimeout(()=>vpsLoad(),6000);}
+vpsLoad();
+setInterval(()=>{if(document.getElementById('kVps'))vpsLoad();},60000);
 /* v3.18.25 定时转移：状态行 + 立即执行 */
 function _fmtTs(ts){if(!ts)return '—';const d=new Date(ts*1000);const p=n=>String(n).padStart(2,'0');return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;}
 function xferStatRender(t){

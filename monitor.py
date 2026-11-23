@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.19.3 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.19.2 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.19.3'
+VERSION = 'v3.21.0'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -228,6 +228,17 @@ SETTINGS_DEFAULTS = {
     'qb_pass': '',                 # qB 密码（设置页留空=不修改）
     'qb_slots': 10,                # 同时下载槽位（写入 qB 的 max_active_downloads）
     'qb_interval_min': 5,          # 轮换间隔（分钟）
+    # ---- v3.20.0 链路监控 + 带宽档位 A/B（RN / 103 等 VPS） ----
+    'vps_enabled': False,          # 总开关（默认关，配好目标再开）
+    'vps_targets': [],             # [{name,kind,host,port,user,auth,key,password,service,config,options}]
+    'vps_poll_min': 5,             # 采集间隔（分钟）
+    'vps_abtest_enabled': False,   # 定时 A/B 开关
+    'vps_abtest_windows': ['20:30', '10:00'],   # A/B 窗口（HH:MM，±3 分钟内触发一次）
+    'vps_apply_enabled': False,    # 允许一键改档（默认关，防误改线上节点）
+    'vps_proxy': 'http://172.24.0.1:10809',     # NAS 侧 hy2 客户端 HTTP 代理（v4 测速出口）
+    'vps_proxy_v6': 'http://172.24.0.1:10819',  # NAS 侧 hy2 IPv6 客户端代理（v6 测速出口）
+    'vps_test_mb': 10,             # 单流测试体积（MB）
+    'vps_test_conc': 8,            # 并发连接数
     # v3.18.19：喂料静置保护——源目录条目最近 N 秒内还在变动就先不搬（防搬半截）
     # MoviePilot 等工具「先建目录再写文件」，写入中途整夹 MOVE 会把它写崩。
     'feed_settle_seconds': 300,
@@ -411,6 +422,7 @@ def settings_load():
               'alert_stall_enabled', 'stall_grace_enabled', 'alert_finish_enabled',
               'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'qb_enabled',
               'auto_restart_enabled', 'hosts_enabled',
+              'vps_enabled', 'vps_abtest_enabled', 'vps_apply_enabled',
               'relay_enabled'):          # v2.9.20
         SETTINGS[k] = bool(SETTINGS[k])
     for k in ('interval_500_min', 'interval_speed_min', 'count_500_threshold',
@@ -419,6 +431,7 @@ def settings_load():
               'feed_settle_seconds',
               'xfer_batch_limit', 'xfer_interval_min', 'xfer_settle_seconds',
               'qb_slots', 'qb_interval_min',
+              'vps_poll_min', 'vps_test_mb', 'vps_test_conc',
               'relay_min_quota'):        # v2.9.20
         try:
             v = type(SETTINGS_DEFAULTS[k])(SETTINGS[k])
@@ -2292,6 +2305,16 @@ def _watch_shell_run(rid: int, source: str) -> None:
                     # #31278 running 中即报「成功未派生」=文案失实）；且壳仍在 running
                     # 时不算空转（还没扫完），只有 succeeded 后满 180 秒无派生才告警
                     if st == 'succeeded':
+                        # 2026-11-23：秒退（<5s）多半是 ETKN 互斥跳过（上一轮刚跑完），
+                        # 不是 115 配额问题，别刷告警。
+                        try:
+                            _t1 = _parse_ts(d.get('started_at'))
+                            _t2 = _parse_ts(d.get('finished_at'))
+                            if _t1 and _t2 and (_t2 - _t1).total_seconds() < 5:
+                                print('[watch] 壳任务 #%s 秒退（互斥跳过），不告警' % rid, flush=True)
+                                return
+                        except Exception:
+                            pass
                         _alert_push('feed_err', '疑似 115 配额受限，未真正开始整理', [
                             f'手动整理壳任务 #{rid} 已成功，但 3 分钟内未派生任何整理任务（引擎扫描 115 空转）',
                             '待整理目录文件不会丢，全部原样等待',
@@ -2660,7 +2683,18 @@ def _xfer_run(force: bool = False, quiet_empty: bool = True) -> str:
             parts.append('%d 个散文件' % len(mf))
         lines = ['已转移 ' + ' + '.join(parts), '路径：%s → %s' % (c['src'], c['dst'])]
         if left is not None:
-            lines.append('源目录剩余：%d 个文件夹 + %d 个散文件' % (len(left[0]), len(left[1])))
+            lines.append('源目录剩余（%s）：%d 个文件夹 + %d 个散文件' % (c['src'], len(left[0]), len(left[1])))
+        # 2026-11-23：卡片只报「本段源目录」容易被误读成「115 里没积压了」，
+        # 把下游「自动整理入库」的实时积压一并带上。
+        try:
+            _fs = (SETTINGS.get('feed_src_dir') or '').strip().rstrip('/')
+            if _fs and _fs != c['src']:
+                _dn = _cd2_list_entries(_fs)
+                if _dn is not None:
+                    lines.append('下游待处理（%s）：%d 个文件夹 + %d 个散文件'
+                                 % (_fs, len(_dn[0]), len(_dn[1])))
+        except Exception:
+            pass
         if sd or sf:
             lines.append('另有 %d 项源端已不存在，已跳过' % (len(sd) + len(sf)))
         _xfer_push('xfer', '定时转移完成', lines, 'green')
@@ -3020,9 +3054,23 @@ def _auto_stall_handler(rid, c) -> None:
             return
         _auto_state['pending'] = None  # 观察期已过才告警 → 视为新事件，走正常护栏
     why = _auto_restart_allowed()
+    # v3.21（2026-11-24 #192783）：先取消僵任务，再考虑重启。
+    # 任务线程卡在 sleep/等限速位时，重启容器只会把 DB 里的 run 留成 running 僵尸行
+    # （线程已死、行不结束，队列看着一直有任务），而取消能立刻结束该行并让下一轮重派。
+    if rid in _loop_cancel_state['done']:   # 同一条已取消过，别再重复推卡
+        return
+    s, b = api_post(f'/api/workflows/{rid}/cancel')
+    if s == 200 and isinstance(b, dict) and b.get('cancelled'):
+        _loop_cancel_state['done'].add(rid)
+        _alert_push('auto_cancel', '已自动取消静止任务', [
+            f'任务 #{rid}「{(c or {}).get("title", "")[:40]}」长时间无日志输出，已直接取消',
+            '取消后队列归零，下一轮整理会重新派发；若同一目录再卡同一位置，需查 115 限速/接口',
+            f'任务 ID：{rid}'], tcolor='green')
+        return
     if why:
         _alert_push('stall', '整理任务静止（自动重启受限）', [
-            f'任务 #{rid} 触发自动处置，但{why}', '请人工按标准流程处置'])
+            f'任务 #{rid} 触发自动处置，但{why}',
+            f'取消失败：HTTP {s} {str(b)[:80]}', '请人工按标准流程处置'])
         return
     ok, out = _auto_restart_etkn()
     _auto_state['restarts'].append(now)
@@ -4633,6 +4681,40 @@ _patch_job_lock = threading.Lock()
 _REBASE_SCRIPT = '/vol1/1000/docker/etkn/auto_rebase_patch.py'
 _rebase_job = {'running': False, 'ok': None, 'err': '', 'ts': 0.0, 'started': 0.0, 'log': ''}
 _rebase_job_lock = threading.Lock()
+# [2026-11-23] 修复单：13:48 的 rebase 期间本容器被重启，内存里的 job 状态清零，
+# 面板把「状态丢失」当成「自动修复失败：未知错误」。改为落盘持久化 + 以补丁自检为最终判据。
+_REBASE_STATE_FILE = '/app/data/rebase_job.json'
+
+
+def _rebase_state_save() -> None:
+    try:
+        with _rebase_job_lock:
+            snap = {k: _rebase_job.get(k) for k in ('ok', 'err', 'ts', 'started', 'log', 'running')}
+        tmp = _REBASE_STATE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(snap, fh, ensure_ascii=False)
+        os.replace(tmp, _REBASE_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _rebase_state_load() -> None:
+    try:
+        with open(_REBASE_STATE_FILE, 'r', encoding='utf-8') as fh:
+            d = json.load(fh)
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    with _rebase_job_lock:
+        for k in ('ok', 'err', 'ts', 'started', 'log'):
+            if k in d:
+                _rebase_job[k] = d[k]
+        _rebase_job['running'] = False
+        _rebase_job['interrupted'] = bool(d.get('running'))
+
+
+_rebase_state_load()
 
 
 def _rebase_do():
@@ -4678,12 +4760,25 @@ def _rebase_do():
         log_content += '\n[timeout: 脚本超过 180s 未完成]'
     ok = exit_code == 0
     log_tail = log_content.strip()[-800:]
+    # 判据只认补丁自检：脚本退出码/日志尾部都可能被容器重建、SSH 抖动干扰。
+    try:
+        chk_ok, chk, chk_err = _patch_check_run(timeout=120)
+    except Exception as exc:      # noqa: BLE001
+        chk_ok, chk, chk_err = False, None, str(exc)
+    if chk_ok:
+        ok = True
+        log_tail += '\n[自检] ok=true need_rebase=%s' % (chk or {}).get('need_rebase')
+    else:
+        ok = False
+        log_tail += '\n[自检] 未通过: %s' % (chk_err or '')
     with _rebase_job_lock:
         _rebase_job['ok'] = ok
-        _rebase_job['err'] = '' if ok else log_tail[-200:]
+        _rebase_job['err'] = '' if ok else (chk_err or log_tail[-200:])
         _rebase_job['log'] = log_tail
         _rebase_job['ts'] = time.time()
         _rebase_job['running'] = False
+        _rebase_job['interrupted'] = False
+    _rebase_state_save()
     if ok:
         _alert_push('patch', 'ETKN 补丁自动修复完成', ['shared_pool.py 已 rebase 到最新镜像'], tcolor='green')
     else:
@@ -4699,6 +4794,7 @@ def _rebase_job_start() -> bool:
         # 看起来像「点了立即修复却立刻失败」（2026-10-26 用户报的正是这个现象）。
         _rebase_job.update({'running': True, 'ok': None, 'err': '', 'log': '',
                             'ts': 0.0, 'started': time.time()})
+    _rebase_state_save()
     threading.Thread(target=_rebase_do, daemon=True).start()
     return True
 
@@ -5688,6 +5784,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), 'text/html; charset=utf-8')
             except FileNotFoundError:
                 return self._send(404, '前端未构建'.encode(), 'text/plain; charset=utf-8')
+        if p == '/api/vps':               # v3.20.0 链路监控（RN/103）状态
+            try:
+                import vps_monitor as _vps
+                if 'probe=1' in (u.query or ''):      # 立即采集（后台跑，不阻塞页面）
+                    threading.Thread(target=_vps.run_probe_all, args=(SETTINGS,), daemon=True).start()
+                return self._send(200, json.dumps(_vps.payload(SETTINGS), ensure_ascii=False).encode())
+            except Exception as e:
+                return self._send(500, json.dumps({'ok': False, 'err': '%s: %s' % (type(e).__name__, str(e)[:200])},
+                                                  ensure_ascii=False).encode())
         if p == '/api/status':
             snap = _state.get('snapshot')
             fs = _state.get('fast')
@@ -6143,6 +6248,215 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny()
         if p == '/api/settings':
             return self._do_settings_post()
+        # ---------------- v3.20.0 链路监控（RN/103）----------------
+        if p == '/api/vps/config':
+            b = self._body() or {}
+            if not isinstance(b, dict):
+                return self._send(400, '{"ok":false,"err":"bad body"}'.encode())
+            for k in ('vps_enabled', 'vps_abtest_enabled', 'vps_apply_enabled'):
+                if k in b:
+                    SETTINGS[k] = bool(b[k])
+            for k, lo, hi in (('vps_poll_min', 1, 1440), ('vps_test_mb', 1, 100), ('vps_test_conc', 1, 32)):
+                if k in b:
+                    try:
+                        SETTINGS[k] = max(lo, min(hi, int(b[k])))
+                    except Exception:
+                        pass
+            if isinstance(b.get('vps_proxy'), str):
+                SETTINGS['vps_proxy'] = b['vps_proxy'].strip() or SETTINGS_DEFAULTS['vps_proxy']
+            if isinstance(b.get('vps_proxy_v6'), str):
+                SETTINGS['vps_proxy_v6'] = b['vps_proxy_v6'].strip() or SETTINGS_DEFAULTS['vps_proxy_v6']
+            if isinstance(b.get('vps_abtest_windows'), list):
+                SETTINGS['vps_abtest_windows'] = [str(x).strip() for x in b['vps_abtest_windows']
+                                                  if re.match(r'^\d{1,2}:\d{2}$', str(x).strip())][:6]
+            if isinstance(b.get('vps_targets'), list):
+                old = {(t.get('name') or t.get('host')): t for t in (SETTINGS.get('vps_targets') or [])}
+                clean = []
+                for t in b['vps_targets']:
+                    if not isinstance(t, dict) or not t.get('host'):
+                        continue
+                    d = {k: t.get(k) for k in ('name', 'kind', 'host', 'port', 'user', 'auth', 'key',
+                                               'service', 'config', 'options', 'quota_gb', 'reset_day',
+                                               'ipv6', 'hy2_auth', 'hy2_sni', 'hy2_insecure')}
+                    d['name'] = (d.get('name') or d['host']).strip()
+                    d['kind'] = d.get('kind') or 'hy2'
+                    d['port'] = int(d.get('port') or 22)
+                    d['auth'] = d.get('auth') or ('key' if d.get('key') else 'password')
+                    pw = t.get('password')
+                    if isinstance(pw, str) and pw and pw != '***':
+                        d['password'] = pw
+                    else:
+                        d['password'] = (old.get(d['name']) or {}).get('password', '')
+                    opts = d.get('options') or ([200, 300, 400, 500] if d['kind'] == 'hy2' else [])
+                    try:
+                        d['options'] = [int(x) for x in opts if 10 <= int(x) <= 10000]
+                    except Exception:
+                        d['options'] = []
+                    clean.append(d)
+                SETTINGS['vps_targets'] = clean
+            settings_save()
+            return self._send(200, json.dumps({'ok': True, 'targets': len(SETTINGS.get('vps_targets') or [])},
+                                              ensure_ascii=False).encode())
+        if p == '/api/vps/test':
+            b = self._body() or {}
+            name = str((b or {}).get('target') or '').strip()
+            try:
+                import vps_monitor as _vps
+            except Exception as e:
+                return self._send(500, json.dumps({'ok': False, 'err': str(e)[:150]}).encode())
+            tgt = next((t for t in _vps.targets_of(SETTINGS)
+                        if (t.get('name') or t.get('host')) == name), None)
+            if not tgt:
+                return self._send(400, json.dumps({'ok': False, 'err': '未找到目标 %s' % name},
+                                                  ensure_ascii=False).encode())
+            if tgt.get('kind') == 'entry':
+                return self._send(400, json.dumps({'ok': False, 'err': '该目标只做监控，不支持档位 A/B'},
+                                                  ensure_ascii=False).encode())
+            mb = int((b or {}).get('mb') or SETTINGS.get('vps_test_mb') or 10)
+            conc = int((b or {}).get('conc') or SETTINGS.get('vps_test_conc') or 8)
+
+            def _vps_test_run():
+                try:
+                    r = _vps.abtest(tgt, SETTINGS.get('vps_proxy'), tgt.get('options') or [200, 300, 400, 500],
+                                    mb=mb, conc=conc)
+                    if r.get('ok') and r.get('best'):
+                        bst = r['best']
+                        push_both(_alert_text('链路 A/B · %s' % name,
+                                              ['窗口 %s · 单流 %s / 并发 %s Mbps' % (r.get('window'), bst.get('single'), bst.get('conc')),
+                                               '建议 %s mbps（得分 %s）' % (bst.get('up'), bst.get('score')),
+                                               '已恢复原档 %s' % r.get('original')]),
+                                  title='🔗 %s A/B 完成' % name)
+                    else:
+                        push_both(_alert_text('链路 A/B · %s' % name, ['失败：%s' % (r.get('err') or '无有效结果')]),
+                                  title='🔗 %s A/B 失败' % name)
+                except Exception as e:
+                    print('[vps] A/B 异常 %s: %s: %s' % (name, type(e).__name__, e), flush=True)
+            threading.Thread(target=_vps_test_run, daemon=True).start()
+            return self._send(200, json.dumps({'ok': True, 'msg': '已开始测速，约 1–2 分钟（完成会推送）'},
+                                              ensure_ascii=False).encode())
+        if p == '/api/vps/calibrate':
+            b = self._body() or {}
+            name = str((b or {}).get('target') or '').strip()
+            try:
+                used = float((b or {}).get('used_gb'))
+            except Exception:
+                return self._send(400, json.dumps({'ok': False, 'err': 'used_gb 非法'},
+                                                  ensure_ascii=False).encode())
+            try:
+                import vps_monitor as _vps
+                r = _vps.calibrate(name, used, _vps.targets_of(SETTINGS))
+            except Exception as e:
+                return self._send(500, json.dumps({'ok': False, 'err': str(e)[:150]},
+                                                  ensure_ascii=False).encode())
+            return self._send(200, json.dumps(r, ensure_ascii=False).encode())
+        if p == '/api/vps/quota':
+            b = self._body() or {}
+            name = str((b or {}).get('target') or '').strip()
+            try:
+                quota = float((b or {}).get('quota_gb'))
+            except Exception:
+                return self._send(400, json.dumps({'ok': False, 'err': 'quota_gb 非法'},
+                                                  ensure_ascii=False).encode())
+            hit = False
+            for t in (SETTINGS.get('vps_targets') or []):
+                if (t.get('name') or t.get('host')) == name:
+                    t['quota_gb'] = quota
+                    hit = True
+            if not hit:
+                return self._send(400, json.dumps({'ok': False, 'err': '未找到目标'}, ensure_ascii=False).encode())
+            try:
+                reset_day = int((b or {}).get('reset_day') or 0)
+                if 1 <= reset_day <= 28:
+                    for t in (SETTINGS.get('vps_targets') or []):
+                        if (t.get('name') or t.get('host')) == name:
+                            t['reset_day'] = reset_day
+            except Exception:
+                pass
+            settings_save()
+            return self._send(200, json.dumps({'ok': True, 'target': name, 'quota_gb': quota},
+                                              ensure_ascii=False).encode())
+        if p == '/api/vps/v6test':
+            b = self._body() or {}
+            name = str((b or {}).get('target') or '').strip()
+            try:
+                import vps_monitor as _vps
+            except Exception as e:
+                return self._send(500, json.dumps({'ok': False, 'err': str(e)[:150]}).encode())
+            tgt = next((t for t in _vps.targets_of(SETTINGS)
+                        if (t.get('name') or t.get('host')) == name), None)
+            if not tgt:
+                return self._send(400, json.dumps({'ok': False, 'err': '未找到目标 %s' % name},
+                                                  ensure_ascii=False).encode())
+
+            def _v6_run():
+                try:
+                    r = _vps.v6_measure(tgt, SETTINGS.get('vps_proxy_v6'),
+                                        mb=int(SETTINGS.get('vps_test_mb') or 10),
+                                        conc=int(SETTINGS.get('vps_test_conc') or 8))
+                    if r.get('ok'):
+                        push_both(_alert_text('IPv6 测速 · %s' % name,
+                                              ['%s' % r.get('ipv6'),
+                                               '单流 %s / 并发 %s Mbps（得分 %s）' % (
+                                                   r.get('single'), r.get('conc'), r.get('score'))]),
+                                  title='🌐 %s IPv6 测速' % name)
+                    else:
+                        push_both(_alert_text('IPv6 测速 · %s' % name,
+                                              ['失败：%s' % (r.get('err') or '无有效结果')]),
+                                  title='🌐 %s IPv6 失败' % name)
+                except Exception as e:
+                    print('[vps] v6 测速异常 %s: %s: %s' % (name, type(e).__name__, e), flush=True)
+            threading.Thread(target=_v6_run, daemon=True).start()
+            return self._send(200, json.dumps({'ok': True, 'msg': '已开始 IPv6 测速，约 30–60 秒'},
+                                              ensure_ascii=False).encode())
+        if p == '/api/vps/apply':
+            b = self._body() or {}
+            if not SETTINGS.get('vps_apply_enabled'):
+                return self._send(403, json.dumps({'ok': False, 'err': '「允许一键改档」未开启'},
+                                                  ensure_ascii=False).encode())
+            name = str((b or {}).get('target') or '').strip()
+            try:
+                up = int((b or {}).get('up'))
+            except Exception:
+                return self._send(400, '{"ok":false,"err":"up 非法"}'.encode())
+            try:
+                import vps_monitor as _vps
+            except Exception as e:
+                return self._send(500, json.dumps({'ok': False, 'err': str(e)[:150]}).encode())
+            tgt = next((t for t in _vps.targets_of(SETTINGS)
+                        if (t.get('name') or t.get('host')) == name), None)
+            if not tgt or tgt.get('kind') == 'entry':
+                return self._send(400, json.dumps({'ok': False, 'err': '目标不存在或不支持改档'},
+                                                  ensure_ascii=False).encode())
+
+            def _vps_apply_run():
+                try:
+                    r = _vps.apply_up(tgt, SETTINGS.get('vps_proxy'), up,
+                                      mb=int(SETTINGS.get('vps_test_mb') or 10),
+                                      conc=int(SETTINGS.get('vps_test_conc') or 8))
+                    if r.get('rolled_back'):
+                        push_both(_alert_text('链路改档 · %s' % name,
+                                              ['%s → %s mbps 后变差，已自动回滚到 %s' % (
+                                                  r.get('original'), r.get('up'), r.get('original')),
+                                               '改前得分 %s / 改后 %s' % ((r.get('before') or {}).get('score'),
+                                                                       (r.get('after') or {}).get('score'))]),
+                                  title='↩️ %s 已回滚' % name)
+                except Exception as e:
+                    print('[vps] apply 异常 %s: %s: %s' % (name, type(e).__name__, e), flush=True)
+            threading.Thread(target=_vps_apply_run, daemon=True).start()
+            return self._send(200, json.dumps({'ok': True, 'msg': '已开始改档 + 复测，结果会推送'},
+                                              ensure_ascii=False).encode())
+        if p == '/api/notify':            # v3.31：外部脚本通用推送（如 IPv6 地址变更通知路由器防火墙同步）
+            b = self._body() or {}
+            if not isinstance(b, dict):
+                return self._send(400, '{"ok":false,"err":"bad body"}'.encode())
+            _title = str(b.get('title') or '外部通知')[:60]
+            _text = str(b.get('text') or '').strip()[:2000]
+            if not _text:
+                return self._send(400, '{"ok":false,"err":"text required"}'.encode())
+            ok, err = push_both(_alert_text(_title, _text.split('\n')),
+                                title=_title, tcolor=str(b.get('color') or 'blue'))
+            record_push('notify', _text, ok, err)
+            return self._send(200, json.dumps({'ok': ok, 'err': err}, ensure_ascii=False).encode())
         if p == '/api/test-push':
             # v3.18.1：正文与「送达渠道」按**已开启的通道**生成——只开企微时不再谎称飞书可达
             chs = []
@@ -6498,6 +6812,19 @@ def main():
     threading.Thread(target=_feed_loop, daemon=True).start()   # v2.9.3 喂料兜底轮询（修死锁）
     threading.Thread(target=_xfer_loop, daemon=True).start()        # v3.18.27 定时转移（独立）
     threading.Thread(target=_qb_loop, daemon=True).start()          # v3.19.0 qB 队列轮换（内置）
+    try:                                                            # v3.20.0 链路监控（RN/103）
+        import vps_monitor as _vpsmod
+
+        def _vps_alert(title, lines):
+            try:
+                ok, err = push_both(_alert_text(title, lines), title='🔗 %s' % title)
+                record_push('vps', title + ' · ' + ' / '.join(lines), ok, err)
+            except Exception:
+                pass
+
+        _vpsmod.start_thread(lambda: SETTINGS, alert=_vps_alert)
+    except Exception as e:
+        print('[vps] 启动失败：%s: %s' % (type(e).__name__, e), flush=True)
     threading.Thread(target=_patch_loop, daemon=True).start()   # v2.9.22 ETKN bind-mount 补丁自检（默认 1h）
     port = int(os.environ.get('MONITOR_PORT', '8620'))
     srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
