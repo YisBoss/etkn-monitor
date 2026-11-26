@@ -673,6 +673,8 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>只搬含音频的文件夹<span class="why">开=扫到音频/歌词/整轨才搬，防止视频剧集误入音乐源；关=源目录内全部搬</span></label><label class="switch"><input type="checkbox" id="cfgMXAudio"><span class="slider"></span></label></div>
         <div class="setrow"><label>搬完自动触发音乐整理<span class="why">强烈建议开：不触发的话音频躺在待整理目录，视频整理一跑会被当「非视频」移入未识别并删根</span></label><label class="switch"><input type="checkbox" id="cfgMXAuto"><span class="slider"></span></label></div>
         <div class="setrow"><label>静置保护<span class="why">最近 N 秒内还在变动的条目本轮不搬，防搬半截（0=关）</span></label><input type="number" id="cfgMXSettle" min="0" style="max-width:120px"></div>
+        <div class="setrow"><label>搬完等几秒再整理<span class="why">115 移动是异步的，等列表稳定再触发，避免「源文件已消失/已变化」（推荐 20）</span></label><input type="number" id="cfgMXOrgDelay" min="0" max="300" style="max-width:120px"></div>
+        <div class="setrow"><label>队列上限<span class="why">ETKN 里音乐整理运行+排队超过这个数就先不搬，防边扫边搬（推荐 5）</span></label><input type="number" id="cfgMXQMax" min="1" style="max-width:120px"></div>
         <div class="setrow"><label>音乐转移状态<span class="why">最近一次结果 / 下一轮时间 / 音乐整理是否已接上</span></label><div id="mxferStat" class="sub" style="text-align:right">—</div></div>
         <div class="setgroup" data-g="42" onclick="tglGroup(this)">【qB 队列轮换】<span class="tgl">▶</span></div>
         <div class="setrow"><label>轮换开关<span class="why">开启后按间隔自动让出死种、补满槽位；只动本功能停掉的种子（带 AUTO_RETRY 标签），手动停的不碰</span></label><label class="switch"><input type="checkbox" id="cfgQOn"><span class="slider"></span></label></div>
@@ -1391,6 +1393,8 @@ async function cfgLoad(){
     document.getElementById('cfgMXDelay').value=d.mxfer_trigger_delay??10;
     document.getElementById('cfgMXIv').value=d.mxfer_interval_min??10;
     document.getElementById('cfgMXSettle').value=d.mxfer_settle_seconds??60;
+    document.getElementById('cfgMXOrgDelay').value=d.mxfer_organize_delay??20;
+    document.getElementById('cfgMXQMax').value=d.mxfer_queue_max??5;
     document.getElementById('cfgMXAudio').checked=d.mxfer_audio_only!==false;
     document.getElementById('cfgMXAuto').checked=d.mxfer_auto_organize!==false;
     mxferStatRender(d.mxfer_state||null);
@@ -1499,6 +1503,8 @@ async function cfgSave(){
         mxfer_trigger_delay:Math.max(0,Math.min(600,+document.getElementById('cfgMXDelay').value||0)),
         mxfer_interval_min:Math.max(0,+document.getElementById('cfgMXIv').value||0),
         mxfer_settle_seconds:Math.max(0,+document.getElementById('cfgMXSettle').value||0),
+        mxfer_organize_delay:Math.max(0,Math.min(300,+document.getElementById('cfgMXOrgDelay').value||0)),
+        mxfer_queue_max:Math.max(1,+document.getElementById('cfgMXQMax').value||5),
         mxfer_audio_only:document.getElementById('cfgMXAudio').checked,
         mxfer_auto_organize:document.getElementById('cfgMXAuto').checked,
         qb_enabled:document.getElementById('cfgQOn').checked,
@@ -1971,6 +1977,8 @@ function mxferStatRender(t){
   const m=t.last_music||{};
   if(m.ok)parts.push('音乐整理已接上：新建 '+m.queued+' 个任务');
   else if(m.msg)parts.push('音乐整理触发失败：'+String(m.msg).slice(0,50));
+  const q=t.music_queue||{};
+  if(q.running||q.queued)parts.push('音乐队列 '+(q.running+q.queued)+' 张：运行 '+q.running+' / 排队 '+q.queued+(q.eta_min?'（约 '+q.eta_min+' 分钟）':''));
   if(t.last_error)parts.push('错误：'+String(t.last_error).slice(0,60));
   el.textContent=parts.join('｜');
 }

@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.3'
+VERSION = 'v3.22.5'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -231,6 +231,8 @@ SETTINGS_DEFAULTS = {
     'mxfer_trigger_delay': 10,     # 音乐整理结束后多少秒再搬下一批
     'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
     'mxfer_settle_seconds': 60,    # 静置保护：最近 N 秒仍在变动的条目本轮跳过
+    'mxfer_organize_delay': 20,    # 搬完后等 N 秒再触发音乐整理（等 115 移动异步落盘）
+    'mxfer_queue_max': 5,          # ETKN 音乐整理队列超过 N 个时先不再搬（防边扫边搬）
     'mxfer_audio_only': True,      # 只搬含音频的文件夹（防视频剧集混进音乐源）
     'mxfer_auto_organize': True,   # 搬完立即触发「音乐整理」
     # ---- v3.19.0 qB 队列轮换（内置线程，替代 Hermes 定时任务；零 token） ----
@@ -444,7 +446,7 @@ def settings_load():
               'feed_settle_seconds',
               'xfer_batch_limit', 'xfer_interval_min', 'xfer_settle_seconds',
               'mxfer_batch_limit', 'mxfer_interval_min', 'mxfer_settle_seconds',
-              'mxfer_trigger_delay',
+              'mxfer_trigger_delay', 'mxfer_organize_delay', 'mxfer_queue_max',
               'qb_slots', 'qb_interval_min',
               'vps_poll_min', 'vps_test_mb', 'vps_test_conc',
               'relay_min_quota'):        # v2.9.20
@@ -1795,7 +1797,7 @@ def _wecom_run_action(key: str):
             if busy:
                 wecom_push('整理队列非空，未触发。')
                 return
-            s, b = api_post('/api/task-center/tasks/organize-p115/runs',
+            s, b = _post_organize_p115(
                             {'parameters': {'trigger': 'telegram', 'task_key': 'organize-p115',
                                             'module_key': 'p115_organize',
                                             'handoff_mode': 'independent'}})
@@ -2087,7 +2089,7 @@ def _dst_guard_trigger() -> bool:
                               'module_key': 'p115_organize', 'handoff_mode': 'independent'}}
     s, b = None, None
     for _attempt in range(3):
-        s, b = api_post('/api/task-center/tasks/organize-p115/runs', payload)
+        s, b = _post_organize_p115(payload)
         if s in (200, 201, 202):
             break
         if _attempt < 2 and s == -1:
@@ -2147,6 +2149,15 @@ def _dst_guard_once() -> str:
         _dst_guard['last_sig'] = (0, 0)
         return 'empty'
     now = time.time()
+    # v3.22.5：待整理目录里有专辑时，视频整理绝不能跑（会把音频丢进未识别目录再删空根），
+    # 交给音乐整理消化；判据用 ETKN 自己的扫描结果，不靠 em 猜目录结构。
+    probe = _mxfer_probe_music()
+    if probe['queued'] or probe['existing']:
+        if now - _dst_guard.get('last_music', 0.0) >= 120:
+            _dst_guard['last_music'] = now
+            print('[dst_guard] 待整理目录有 %d 张专辑待音乐整理（新排 %d / 在队 %d），已改走音乐整理'
+                  % (probe['queued'] + probe['existing'], probe['queued'], probe['existing']), flush=True)
+        return 'music'
     sig = (len(dirs), len(files))
     since = now - _dst_guard['last_trigger']
     if since < DST_GUARD_COOLDOWN:
@@ -2364,7 +2375,7 @@ def _feed_delayed_trigger(moved_n: int, total_files: int, n_dirs: int = 0, n_fil
     # 最多 3 次、间隔 15s，绕过 ~20s 的重启窗口；限流/HTTP 4xx/5xx 不重试（重试无意义）。
     s, b = None, None
     for _attempt in range(3):
-        s, b = api_post('/api/task-center/tasks/organize-p115/runs', payload)
+        s, b = _post_organize_p115(payload)
         if s in (200, 201, 202):
             break
         if _attempt < 2 and s == -1:
@@ -2768,6 +2779,7 @@ _MUSIC_EXT = ('.flac', '.ape', '.wav', '.mp3', '.m4a', '.aac', '.ogg', '.opus', 
 _VIDEO_EXT = ('.mkv', '.mp4', '.avi', '.ts', '.m2ts', '.rmvb', '.wmv', '.mov', '.flv',
               '.iso', '.mpg', '.mpeg', '.webm', '.m4v')
 
+_staging_music_cache = {'ts': 0.0, 'dst': None, 'dirs': []}   # v3.22.5 待整理目录音乐夹探测缓存
 _mxfer_state = {'last': 0.0, 'next': 0.0, 'last_status': '', 'last_counts': {},
                 'running': False, 'last_error': '', 'last_music': {}, 'awaiting': None}
 _mxfer_lock = threading.Lock()
@@ -2783,6 +2795,8 @@ def _mxfer_cfg() -> dict:
         'delay': max(0, min(600, int(SETTINGS.get('mxfer_trigger_delay') or 0))),
         'iv': max(0, int(SETTINGS.get('mxfer_interval_min') or 0)),
         'settle': max(0, int(SETTINGS.get('mxfer_settle_seconds') or 0)),
+        'org_delay': max(0, min(300, int(SETTINGS.get('mxfer_organize_delay') or 0))),
+        'qmax': max(1, int(SETTINGS.get('mxfer_queue_max') or 5)),
         'audio_only': bool(SETTINGS.get('mxfer_audio_only')),
         'auto': bool(SETTINGS.get('mxfer_auto_organize')),
     }
@@ -2831,36 +2845,189 @@ def _mxfer_trigger_music() -> dict:
     return {'ok': False, 'msg': 'HTTP %s %s' % (s, body)}
 
 
+def _music_queue_depth() -> tuple:
+    """ETKN 里音乐整理任务（task_key=organize-music）的 (运行数, 排队数)。
+    用于「队列太深就先别搬」与「等全部音乐任务清空」，避免边扫边搬导致源文件快照失效。"""
+    run = que = 0
+    for state in ('running', 'queued'):
+        off = 0
+        while off < 300:
+            code, body = api_get(f'/api/workflows?status={state}&limit={PAGE}&offset={off}')
+            if code != 200 or not isinstance(body, dict):
+                break
+            items = body.get('items') or []
+            hit = 0
+            for it in items:
+                params = it.get('parameters') or {}
+                if (params.get('task_key') == 'organize-music'
+                        or params.get('module_key') == 'organize-music'
+                        or (it.get('display_title') or '').startswith('音乐整理')):
+                    hit += 1
+            if state == 'running':
+                run += hit
+            else:
+                que += hit
+            if len(items) < PAGE:
+                break
+            off += PAGE
+    return run, que
+
+
+def _organize_p115_blocked() -> tuple:
+    """音乐整理进行中 → 抑制视频整理触发（返回 (blocked, why)）。
+    两者共用「待整理目录」：视频流水线把音频当「非视频」移进未识别目录，再删掉空根，
+    正在排队的音乐专辑随即报「文件不存在或已删除 / 源文件已变化」（2026-11-26 实证）。"""
+    run, que = _music_queue_depth()
+    if run or que:
+        return True, '音乐整理队列 %d 个（运行 %d / 排队 %d），暂不触发视频整理' % (run + que, run, que)
+    probe = _mxfer_probe_music()
+    pend = probe['queued'] + probe['existing']
+    if pend:
+        return True, ('待整理目录里还有 %d 张专辑等着音乐整理（本轮新排 %d / 已在队 %d），暂不触发视频整理'
+                      % (pend, probe['queued'], probe['existing']))
+    return False, ''
+
+
+def _post_organize_p115_raw(payload: dict) -> tuple:
+    """底层入口：真正 POST 到 ETKN「整理网盘文件」。外部一律走 _post_organize_p115。"""
+    return api_post('/api/task-center/tasks/organize-p115/runs', payload)
+
+
+_music_depth_cache = {'ts': 0.0, 'running': 0, 'queued': 0, 'busy': False}
+
+
+def _music_depth_refresh() -> None:
+    """后台刷新音乐队列深度（不打慢 /api/settings）。"""
+    if _music_depth_cache['busy']:
+        return
+    _music_depth_cache['busy'] = True
+    try:
+        run, que = _music_queue_depth()
+        _music_depth_cache.update({'ts': time.time(), 'running': run, 'queued': que})
+    except Exception:
+        pass
+    finally:
+        _music_depth_cache['busy'] = False
+
+
+def _music_fast_depth() -> dict:
+    """面板展示用的音乐队列深度（运行/排队/预计剩余分钟）。
+
+    深度查一次要翻几页 /api/workflows，不能放在 /api/settings 同步路径上：
+    过期就起后台线程刷新，先返回上一份快照。单张专辑实测约 60–90 秒，
+    ETA 按 75 秒/张粗算，给的是数量级不是承诺。
+    """
+    if time.time() - _music_depth_cache['ts'] > 45 and not _music_depth_cache['busy']:
+        try:
+            threading.Thread(target=_music_depth_refresh, daemon=True).start()
+        except Exception:
+            pass
+    run = int(_music_depth_cache['running'] or 0)
+    que = int(_music_depth_cache['queued'] or 0)
+    return {'running': run, 'queued': que, 'eta_min': int((que * 75) // 60)}
+
+
+def _mxfer_probe_music(cache_sec: int = 300) -> dict:
+    """让 ETKN 自己判「待整理目录里有没有待整理的专辑」——比自己爬目录判准且便宜。
+
+    v3.22.5：视频整理与音乐整理共用「待整理目录」。视频流水线会把音频当「非视频」
+    移进未识别目录、再删掉空根，排队中的音乐任务随即报「文件不存在/源文件已变化」。
+    音乐夹常常是 歌手/专辑/CD1/曲目 多层结构，靠 em 自己按扩展名探测既慢又容易漏，
+    而 /api/music-organizer/run 本身就是 ETKN 的扫描入口：返回 queued/existing 即说明
+    目录里确有专辑。结果缓存 300 秒，避免视频触发流程被反复扫描拖慢。
+    """
+    now = time.time()
+    c = _staging_music_cache
+    if now - c.get('ts', 0.0) < cache_sec and c.get('ok'):
+        return dict(c)
+    res = {'ok': False, 'queued': 0, 'existing': 0, 'ts': now}
+    try:
+        s, b = api_post('/api/music-organizer/run', {})
+        if s in (200, 201, 202) and isinstance(b, dict):
+            res.update({'ok': True,
+                        'queued': int(b.get('queued') or 0),
+                        'existing': int(b.get('existing') or 0)})
+    except Exception:
+        pass
+    if res['ok']:
+        _staging_music_cache.update(res)
+    return res
+
+
+def _post_organize_p115(payload: dict) -> tuple:
+    """所有「触发整理网盘文件」的统一入口：先过音乐互斥闸门。"""
+    blocked, why = _organize_p115_blocked()
+    if blocked:
+        print('[guard] %s' % why, flush=True)
+        _mxfer_state['video_blocked_note'] = why
+        return 409, {'blocked': 'organize-music', 'detail': why}
+    _mxfer_state['video_blocked_note'] = ''
+    return _post_organize_p115_raw(payload)
+
+
+def _video_organize_running() -> bool:
+    """视频整理（organize-p115）是否在跑：音乐转移必须等它结束再往共用目录塞音乐。"""
+    for state in ('running', 'queued'):
+        code, body = api_get('/api/workflows?status=%s&limit=%d&offset=0' % (state, PAGE))
+        if code != 200 or not isinstance(body, dict):
+            continue
+        for it in body.get('items') or []:
+            params = it.get('parameters') or {}
+            if params.get('task_key') == 'organize-p115' or (it.get('display_title') or '').startswith(('网盘整理', '手动整理网盘文件')):
+                return True
+    return False
+
+
 def _mxfer_watch_music(run_ids: list) -> None:
-    """等本批「音乐整理」全部结束 → 推送完成卡片 → 按设定秒数再搬下一批。
-    这就是「整理结束后立刻转移」的事件驱动实现：不靠固定间隔猜时间。"""
-    deadline = time.time() + 6 * 3600
+    """等「音乐整理」全部结束（本批 + ETKN 自己追加的收尾任务）→ 推送结果 → 按秒数搬下一批。
+    只看本批 run_ids 不够：ETKN 会追加「待整理音乐收尾」任务，且边扫边搬会让排队中的
+    任务拿到过期快照（报「源文件已消失/已变化」）。所以判据是全局音乐队列清零。"""
+    deadline = time.time() + 8 * 3600
+    t0 = time.time()
     ok = failed = 0
-    states = {}
+    failed_titles = []
+    last_run = last_que = 0
     while time.time() < deadline:
-        time.sleep(10)
-        active = False
+        time.sleep(12)
+        run_now, que_now = _music_queue_depth()
         ok = failed = 0
+        failed_titles = []
         for rid in run_ids:
             code, body = api_get(f'/api/workflows/{rid}')
-            st = (body or {}).get('status') if code == 200 and isinstance(body, dict) else ''
-            states[rid] = st
-            if st in ('queued', 'running', ''):
-                active = True
-            elif st == 'succeeded':
+            if code != 200 or not isinstance(body, dict):
+                continue
+            st = body.get('status') or ''
+            if st == 'succeeded':
                 ok += 1
             elif st in ('failed', 'cancelled'):
                 failed += 1
-        if not active:
+                failed_titles.append((body.get('display_title') or '任务 %s' % rid).replace('音乐整理 · ', '')[:26])
+        last_run, last_que = run_now, que_now
+        if not run_now and not que_now:
             break
     c = _mxfer_cfg()
-    lines = ['本批 %d 个整理任务：成功 %d，失败 %d' % (len(run_ids), ok, failed)]
-    if failed:
-        lines.append('失败的专辑仍留在待整理目录，可到 ETKN 任务中心点「重试失败步骤」')
+    mins = int((time.time() - t0) // 60)
+    lines = ['本批 %d 张专辑：成功 %d · 失败 %d · 用时 %d 分' % (len(run_ids), ok, failed, mins)]
+    if last_run or last_que:
+        lines.append('ETKN 里仍有 %d 张在整理（运行 %d / 排队 %d），本批之外的专辑还在跑'
+                     % (last_run + last_que, last_run, last_que))
+    else:
+        lines.append('ETKN 音乐整理队列已清空（没有遗留待整理专辑）')
+    if failed_titles:
+        lines.append('失败：' + '、'.join(failed_titles[:3]) + ('…' if len(failed_titles) > 3 else ''))
+        lines.append('这些专辑仍在待整理目录，下一轮会自动再试一次；连续失败请到 ETKN 任务中心看重试记录')
     if SETTINGS.get('mxfer_enabled'):
-        lines.append('%d 秒后自动转移下一批（源目录还有内容就继续）' % c['delay'])
+        lines.append('%d 秒后转移下一批（源目录还有内容就继续）' % c['delay'])
     _mxfer_push('mxfer', '音乐整理完成', lines, 'green' if not failed else 'yellow')
     _mxfer_state['awaiting'] = None
+    _mxfer_state['last_counts'] = dict(_mxfer_state.get('last_counts') or {}, music_failed=failed)
+    # 有失败 → 先把待整理目录里剩下的再交给音乐整理试一次，不急着搬新货
+    if failed:
+        try:
+            api_post('/api/music-organizer/run', {})
+            print('[mxfer] 本批有 %d 个失败，已重新触发音乐整理做一次自动重试' % failed, flush=True)
+        except Exception as e:
+            print('[mxfer] 重试触发失败：%s' % e, flush=True)
     if SETTINGS.get('mxfer_enabled'):
         _mxfer_state['next'] = time.time() + max(0, c['delay'])
 
@@ -2953,6 +3120,10 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
             lines.append('另有 %d 项源端已不存在，已跳过' % (len(sd) + len(sf)))
         music = {}
         if c['auto']:
+            if c['org_delay']:
+                # 115 的 MOVE 是异步的：刚搬完立刻扫列目录，经常拿到「半落盘」的清单，
+                # 排队任务随后就报「源文件已消失/已变化」。等几秒让列表稳定再触发。
+                time.sleep(c['org_delay'])
             music = _mxfer_trigger_music()
             _mxfer_state['last_music'] = dict(music)
             if music.get('ok'):
@@ -3003,6 +3174,17 @@ def _mxfer_loop() -> None:
             now = time.time()
             if _mxfer_state.get('awaiting') or _mxfer_state['running']:
                 continue
+            if _video_organize_running():
+                _mxfer_state['paused_note'] = '视频整理（organize-p115）正在跑，等它结束再搬音乐'
+                _mxfer_state['next'] = now + 60
+                continue
+            _mrun, _mque = _music_queue_depth()
+            if (_mrun + _mque) > c['qmax']:
+                _mxfer_state['paused_note'] = ('ETKN 音乐整理队列 %d 个（运行 %d / 排队 %d）超过上限 %d，先不搬'
+                                               % (_mrun + _mque, _mrun, _mque, c['qmax']))
+                _mxfer_state['next'] = now + 60
+                continue
+            _mxfer_state['paused_note'] = ''
             if not _mxfer_state['next']:
                 # 开关刚打开：follow 模式 20 秒后先搬一批；interval 模式按间隔等
                 _mxfer_state['next'] = now + (20 if c['mode'] == 'follow' else c['iv'] * 60)
@@ -6389,9 +6571,11 @@ class Handler(BaseHTTPRequestHandler):
                             'last_counts': dict(_mxfer_state.get('last_counts') or {}),
                             'last_music': dict(_mxfer_state.get('last_music') or {}),
                             'mode': str(SETTINGS.get('mxfer_mode') or 'follow'),
+                            'paused_note': _mxfer_state.get('paused_note') or '',
                             'delay': int(SETTINGS.get('mxfer_trigger_delay') or 0),
                             'awaiting': (dict(_mxfer_state.get('awaiting') or {}) or None),
-                            'running': bool(_mxfer_state.get('running'))}
+                            'running': bool(_mxfer_state.get('running')),
+                            'music_queue': _music_fast_depth()}
         d['qb_pass_set'] = bool(SETTINGS.get('qb_pass'))
         d.pop('qb_pass', None)          # v3.19.0：qB 密码永不回传，留空=不修改
         d['qb_state'] = {'enabled': bool(SETTINGS.get('qb_enabled')),
@@ -6437,6 +6621,7 @@ class Handler(BaseHTTPRequestHandler):
                       ('xfer_settle_seconds', 0),
                       ('mxfer_batch_limit', 1), ('mxfer_interval_min', 0),
                       ('mxfer_settle_seconds', 0), ('mxfer_trigger_delay', 0),
+                      ('mxfer_organize_delay', 0), ('mxfer_queue_max', 1),
                       ('qb_slots', 1), ('qb_interval_min', 1),
                       ('loop_prepare_max', 2), ('loop_repeat_min', 10)):   # v3.18.9 空转阈值
             if k in b:
@@ -7011,7 +7196,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {'parameters': {'trigger': 'telegram', 'task_key': 'organize-p115',
                                           'module_key': 'p115_organize',
                                           'handoff_mode': 'independent'}}
-                s, b2 = api_post('/api/task-center/tasks/organize-p115/runs', payload)
+                s, b2 = _post_organize_p115(payload)
             return self._send(s if s > 0 else 502, json.dumps(
                 {'ok': s in (200, 201, 202), 'etkn_status': s, 'etkn_body': b2},
                 ensure_ascii=False).encode())
@@ -7054,7 +7239,7 @@ class Handler(BaseHTTPRequestHandler):
             # 原样转发 ETKN 原生「手动整理网盘文件」运行接口（参数取自历史运行形态）
             payload = {'parameters': {'trigger': 'telegram', 'task_key': 'organize-p115',
                                       'module_key': 'p115_organize', 'handoff_mode': 'independent'}}
-            s, b = api_post('/api/task-center/tasks/organize-p115/runs', payload)
+            s, b = _post_organize_p115(payload)
             if s in (200, 201, 202) and isinstance(b, dict) and b.get('workflow_run_id'):
                 try:
                     _watch_shell_run(int(b['workflow_run_id']), 'panel')  # v2.7.3②：空转监视
