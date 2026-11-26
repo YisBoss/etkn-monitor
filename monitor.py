@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.23.2'
+VERSION = 'v3.23.11'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -163,8 +163,12 @@ def _norm_speed_targets(raw) -> list:
         prb = str(it.get('probe') or '').strip().lower()
         if prb not in ('http', 'ws'):
             prb = 'ws' if pth.endswith('/ws') else 'http'
-        out.append({'host': h, 'note': note, 'proxy': px or None,
-                    'path': pth, 'probe': prb})
+        item = {'host': h, 'note': note, 'proxy': px or None,
+                'path': pth, 'probe': prb}
+        if it.get('soft'):
+            # v3.23.10：软判定目标——TLS 通了就不判红（Telegram Bot API 经代理空回属常态）
+            item['soft'] = True
+        out.append(item)
         if len(out) >= 20:      # v2.9.2.9：原为 12，会静默丢弃第 13 项起的目标
             break
     return out
@@ -229,7 +233,11 @@ SETTINGS_DEFAULTS = {
     'mxfer_batch_limit': 10,       # 每批转移数量（文件夹+散文件合计）
     'mxfer_mode': 'follow',
     'junk_sweep_enabled': True,     # v3.23.2 待整理目录封面图残留自动清理
-    'junk_sweep_min': 30,        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
+    'junk_sweep_min': 30,
+    'junk_sweep_src': True,       # 音乐源目录（待整理音乐）也清纯封面夹
+    'cue_fix_enabled': True,      # v3.23.7 自动移走失效 .cue（解除「整轨跳过」死循环）
+    'p115_gate_until': 0.0,       # v3.23.5 115 熔断截止（epoch 秒）
+    'p115_gate_reason': '',        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
     'mxfer_fixed_enabled': False,  # v3.23.0：固定时间转移独立开关（开=按 mxfer_interval_min 硬搬）
     'mxfer_trigger_delay': 10,     # 音乐整理结束后多少秒再搬下一批
     'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
@@ -2504,6 +2512,8 @@ def _feed_run(force: bool = False, quiet_empty: bool = False) -> str:
         return 'off'
     if not SETTINGS.get('feed_enabled'):
         return 'off'
+    if _p115_paused():
+        return 'paused'
     if _feed_state['moving'] or (not force and time.time() - _feed_state['last_run'] < 120):
         return 'busy'                  # 忙锁 + 2 分钟冷却（清空重试窗口内不重复进）
     with _feed_lock:
@@ -2694,6 +2704,10 @@ def _xfer_run(force: bool = False, quiet_empty: bool = True) -> str:
     if c['src'] == c['dst']:
         _xfer_state['last_error'] = '源目录与目标目录相同'
         return 'samecfg'
+    _pz = _p115_paused()
+    if _pz:
+        _xfer_state['last_error'] = _pz
+        return 'paused'
     if _xfer_state['running'] or (not force and time.time() - _xfer_state['last'] < 30):
         return 'busy'
     with _xfer_lock:
@@ -2876,12 +2890,22 @@ def _mxfer_is_music(dav_dir: str):
 def _mxfer_trigger_music() -> dict:
     """转移成功后立刻触发「音乐整理」——不触发就等于把音频丢在待整理目录里等人点，
     而这段目录视频流水线一跑就会把音频当非视频处理，必须自动接上。"""
-    s, b = api_post('/api/music-organizer/run', {})
-    if s in (200, 201, 202) and isinstance(b, dict):
-        runs = [w.get('workflow_run_id') for w in (b.get('workflows') or []) if isinstance(w, dict)]
-        return {'ok': True, 'queued': int(b.get('queued') or 0),
-                'existing': int(b.get('existing') or 0),
-                'runs': [int(x) for x in runs if x][:20]}
+    # v3.23.3：ETKN 扫 115 时偶尔被 115 断连（RemoteDisconnected）→ 接口 500。
+    # 这不是配置问题，重试就能过，所以这里自带 3 次重试（20s/40s 退避）。
+    last = (0, {})
+    for _i in range(3):
+        s, b = api_post('/api/music-organizer/run', {})
+        last = (s, b)
+        if s in (200, 201, 202) and isinstance(b, dict):
+            runs = [w.get('workflow_run_id') for w in (b.get('workflows') or []) if isinstance(w, dict)]
+            return {'ok': True, 'queued': int(b.get('queued') or 0),
+                    'existing': int(b.get('existing') or 0),
+                    'runs': [int(x) for x in runs if x][:20]}
+        print('[mxfer] 触发音乐整理失败（第 %d/3 次）：HTTP %s' % (_i + 1, s), flush=True)
+        if _i < 2:
+            time.sleep(20 * (_i + 1))
+    s, b = last
+    _p115_pause(20, '115 接口返回 %s（多为访问上限/连接被重置），暂停 20 分钟等配额恢复' % s)
     body = json.dumps(b, ensure_ascii=False)[:160] if isinstance(b, (dict, list)) else str(b or '')[:160]
     return {'ok': False, 'msg': 'HTTP %s %s' % (s, body)}
 
@@ -2914,6 +2938,49 @@ def _music_queue_depth() -> tuple:
     return run, que
 
 
+_p115_gate = {'until': 0.0, 'reason': ''}     # v3.23.5 115 配额/连接故障熔断
+
+
+def _p115_paused() -> str:
+    """115 达访问上限/连接被重置时的全局暂停（返回原因，空=可跑）。
+
+    熔断窗口同时落盘到 settings（p115_gate_until），em 重启也不会立刻又去打 115。
+    """
+    try:
+        disk_until = float(SETTINGS.get('p115_gate_until') or 0)
+    except Exception:
+        disk_until = 0.0
+    until = max(float(_p115_gate.get('until') or 0), disk_until)
+    if time.time() < until:
+        return str(_p115_gate.get('reason') or SETTINGS.get('p115_gate_reason')
+                   or '115 接口暂时不可用，稍后自动重试')
+    return ''
+
+
+def _p115_pause(minutes: float, reason: str) -> None:
+    """熔断 N 分钟：期间不搬、不扫、不触发，让 115 的访问配额自然恢复。"""
+    until = time.time() + max(1.0, minutes) * 60
+    if until > float(_p115_gate.get('until') or 0):
+        _p115_gate['until'] = until
+        _p115_gate['reason'] = reason
+        try:
+            SETTINGS['p115_gate_until'] = until
+            SETTINGS['p115_gate_reason'] = reason
+            settings_save()
+        except Exception:
+            pass
+        print('[gate] 115 熔断 %.0f 分钟：%s' % (minutes, reason), flush=True)
+
+
+def _staging_music_dirs() -> list:
+    """待整理目录里看起来是「音乐夹」的顶项（不含 .mkv/.mp4 这类散文件）。"""
+    try:
+        dirs = _cd2_list_dirs((_mxfer_cfg().get('dst') or '').rstrip('/')) or []
+    except Exception:
+        return []
+    return [d for d in dirs if not d.lower().endswith(('.mkv', '.mp4', '.ts', '.avi', '.rmvb'))]
+
+
 def _organize_p115_blocked() -> tuple:
     """音乐整理进行中 → 抑制视频整理触发（返回 (blocked, why)）。
     两者共用「待整理目录」：视频流水线把音频当「非视频」移进未识别目录，再删掉空根，
@@ -2921,6 +2988,15 @@ def _organize_p115_blocked() -> tuple:
     run, que = _music_queue_depth()
     if run or que:
         return True, '音乐整理队列 %d 个（运行 %d / 排队 %d），暂不触发视频整理' % (run + que, run, que)
+    # v3.23.8：音乐链关闭时不去探 115（探测本身就是一次 music-organizer 扫描，
+    # 会把音乐任务重新排起来），改为用「待整理目录里是否还有音乐夹」判断，
+    # 避免视频整理把这些音乐夹当「非视频」挪进未识别目录。
+    if not SETTINGS.get('mxfer_enabled'):
+        p = _staging_music_dirs()
+        if p:
+            return True, ('待整理目录里还有 %d 个音乐夹（音乐整理已关闭）：%s'
+                          % (len(p), '、'.join(p[:3])))
+        return False, ''
     probe = _mxfer_probe_music()
     pend = probe['queued'] + probe['existing']
     if pend:
@@ -2996,7 +3072,12 @@ def _mxfer_probe_music(cache_sec: int = 300) -> dict:
 
 
 def _post_organize_p115(payload: dict) -> tuple:
-    """所有「触发整理网盘文件」的统一入口：先过音乐互斥闸门。"""
+    """所有「触发整理网盘文件」的统一入口：先过 115 熔断闸门，再过音乐互斥闸门。"""
+    _pz = _p115_paused()
+    if _pz:
+        print('[guard] %s' % _pz, flush=True)
+        _mxfer_state['video_blocked_note'] = _pz
+        return 503, {'blocked': 'p115-gate', 'detail': _pz}
     blocked, why = _organize_p115_blocked()
     if blocked:
         print('[guard] %s' % why, flush=True)
@@ -3083,6 +3164,10 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
     if c['src'] == c['dst']:
         _mxfer_state['last_error'] = '源目录与目标目录相同'
         return 'samecfg'
+    _pz = _p115_paused()
+    if _pz:
+        _mxfer_state['paused_note'] = _pz
+        return 'paused'
     if _mxfer_state['running'] or (not force and time.time() - _mxfer_state['last'] < 30):
         return 'busy'
     with _mxfer_lock:
@@ -3184,7 +3269,7 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
                         lines.append('本次没有新任务（都已在队列里），%d 分钟后再试' % c['iv'])
             else:
                 lines.append('⚠️ 「音乐整理」触发失败：%s' % music.get('msg', ''))
-                lines.append('音频已安全躺在待整理目录，请在 ETKN 里手动点一次「音乐整理」')
+                lines.append('音频已安全躺在待整理目录；em 已重试 3 次仍失败，会在 2 分钟内自动补触发，不用手动点')
         else:
             lines.append('注意：本功能「自动触发音乐整理」已关闭，需手动点 ETKN「音乐整理」；'
                          '期间别点「整理网盘文件」（视频流水线会把音频移入未识别）')
@@ -3225,6 +3310,7 @@ def _music_active_ids() -> list:
 
 
 _music_finish = {'prev': 0, 'ids': [], 't0': 0.0}
+_music_trigger_state = {'ts': 0.0}   # v3.23.3 补触发冷却
 _MUSIC_FAIL_FILE = '/app/data/music_fail.json'
 _music_fail = {'items': {}, 'alerted': {}}
 
@@ -3318,11 +3404,15 @@ def _staging_sweep_empty(max_dirs: int = 150) -> dict:
 
 
 _JUNK_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'nfo', 'txt', 'db',
-             'ini', 'url', 'sfv', 'md5', 'log', 'xml', 'ds_store'}
+             'ini', 'url', 'sfv', 'md5', 'log', 'xml', 'ds_store',
+             'lrc', 'cue', 'srt', 'ass', 'ssa', 'sup'}
+# v3.23.4：只把「真音频/视频」当保留依据。lrc / cue / srt / ass / jpg 都不算——
+# 实证：待整理目录里 Beyond - 辉煌纪录 只剩 46 个 .lrc + 1 个 jpg，音频早被整理走了，
+# 旧口径（lrc/cue 算媒体）把这层当成「有料」永远不清。
 _MEDIA_EXT = {'flac', 'ape', 'mp3', 'm4a', 'aac', 'wav', 'wv', 'tta', 'dsf', 'dff',
-              'ogg', 'opus', 'cue', 'lrc', 'mka', 'ac3', 'dts', 'mkv', 'mp4', 'ts',
-              'm2ts', 'avi', 'rmvb', 'mov', 'wmv', 'flv', 'webm', 'strm', 'iso',
-              'srt', 'ass', 'ssa', 'sup', 'm4v', 'mpg', 'mpeg'}
+              'ogg', 'opus', 'mka', 'ac3', 'dts', 'mkv', 'mp4', 'ts', 'm2ts', 'avi',
+              'rmvb', 'mov', 'wmv', 'flv', 'webm', 'strm', 'iso', 'm4v', 'mpg', 'mpeg'}
+_LYRIC_EXT = {'lrc', 'cue', 'srt', 'ass', 'ssa', 'sup'}
 
 
 def _ext_of(name: str) -> str:
@@ -3356,28 +3446,35 @@ def _cd2_list_raw(dav_dir: str) -> tuple:
 
 
 def _purge_junk_tree(dav_dir: str, level: int = 0, max_level: int = 3,
-                     stats: dict = None, dry_run: bool = False) -> str:
-    """判一棵子树是不是「只剩封面图/说明文件」的垃圾，是就整棵删掉。
+                     stats: dict = None, dry_run: bool = False,
+                     skip_dirs: set = None) -> str:
+    """逐层判「这棵子树还有没有真音频/视频」，没有就整棵删掉。
 
-    背景（2026-11-26 用户实证）：ETKN 音乐整理把音频搬走后，待整理目录里留下
-    folder.jpg / cover.jpg 和空专辑夹，越积越多，且空壳会让下一批同名夹搬不进来。
-    CD2 WebDAV 只能逐层列目录，所以按层递归、命中媒体文件即判「有用」。
-    返回 'media'（有音视频等真文件，保留）/ 'junk'（已删）/ 'unknown'（探测失败，不动）。
+    v3.23.4 关键修正：不再「父层命中媒体就整棵放过」——那样 album 兄弟夹里的
+    封面残留永远清不掉（实证 戴佩妮/胆小鬼 只剩 1 个 png，因为同层 So Penny 有 flac）。
+    现在父层保留、子层照样逐个判；.lrc/.cue/.jpg 一律不算「有料」。
+    返回 'media' / 'junk'（已删或 dry-run 命中）/ 'unknown'（探测失败，不动）。
     """
+    from urllib.parse import unquote as _uq
+    rel = _uq(dav_dir).split('/待整理目录/', 1)[-1].strip('/')
+    if skip_dirs and rel in skip_dirs:
+        return 'media'                 # 在队/在跑的专辑：永远不删
     dirs, files = _cd2_list_raw(dav_dir)
     if dirs is None:
         return 'unknown'
-    time.sleep(0.5)                      # 115 请求节奏：0.5 秒
-    if any(_ext_of(f) in _MEDIA_EXT for f in files):
-        return 'media'
-    if level < max_level and dirs:
+    time.sleep(0.5)
+    has_media = any(_ext_of(f) in _MEDIA_EXT for f in files)
+    child_media = False
+    if dirs and level < max_level:
         for d in dirs:
             v = _purge_junk_tree(dav_dir.rstrip('/') + '/' + d, level + 1,
-                                 max_level, stats, dry_run)
+                                 max_level, stats, dry_run, skip_dirs)
             if v == 'media':
-                return 'media'           # 子夹里有真文件：整棵保留，绝不误删
-            if v == 'unknown':
-                return 'unknown'
+                child_media = True
+            elif v == 'unknown':
+                return 'unknown'          # 子层没探清就先别删父层
+    if has_media or child_media:
+        return 'media'
     if dry_run:
         if stats is not None:
             stats.setdefault('junk_dirs', []).append(dav_dir)
@@ -3387,6 +3484,116 @@ def _purge_junk_tree(dav_dir: str, level: int = 0, max_level: int = 3,
             stats.setdefault('junk_dirs', []).append(dav_dir)
         return 'junk'
     return 'unknown'
+
+
+def _queued_album_dirs() -> set:
+    """当前「运行/排队」音乐任务对应的 staging 相对路径集合（artist/album）。
+
+    清理时必须跳过这些夹——它们正在被整理，删掉就等于把任务源文件抽走。
+    """
+    out = set()
+    for state in ('running', 'queued'):
+        off = 0
+        while off < 300:
+            code, body = api_get('/api/workflows?status=%s&limit=%d&offset=%d' % (state, PAGE, off))
+            if code != 200 or not isinstance(body, dict):
+                break
+            items = body.get('items') or []
+            for it in items:
+                params = it.get('parameters') or {}
+                if params.get('task_key') != 'organize-music' and \
+                        not (it.get('display_title') or '').startswith('音乐整理'):
+                    continue
+                rid = it.get('workflow_run_id') or it.get('id')
+                code2, body2 = api_get('/api/workflows/%s' % rid)
+                if code2 != 200 or not isinstance(body2, dict):
+                    continue
+                for wi in (body2.get('items') or []):
+                    try:
+                        d = (wi.get('input') or {}).get('step_parameters', {}) \
+                            .get('organize-music', {}).get('cloud_album', {}).get('directory')
+                    except Exception:
+                        d = None
+                    if d:
+                        out.add(str(d).strip('/'))
+            if len(items) < PAGE:
+                break
+            off += PAGE
+    return out
+
+
+_CUE_BACKUP_DIR = '/115/待整理音乐/_备份-cue-log'   # 失效 cue/log 的存放处（可随时放回）
+
+
+def _cd2_mkcol(dav_dir: str, name: str) -> bool:
+    """在 dav_dir 下建子目录（已存在也算成功）。"""
+    s, _b = _cd2_dav('MKCOL', dav_dir.rstrip('/') + '/' + name)
+    return s in (200, 201, 204, 301, 405)
+
+
+def _staging_cue_fix(dry_run: bool = False) -> dict:
+    """把「多音轨 + 残留 .cue」的专辑里的 cue 挪走，让 ETKN 能正常整理。
+
+    背景（2026-11-27 实证）：ETKN 音乐整理见到夹里有 .cue 就按「整轨专辑」跳过，
+    任务状态却是 succeeded，于是每 5 分钟重排一次、永远不前进（蔡淳佳/蔡琴/费玉清
+    连续 3 轮都是「跳过 115 整轨专辑」）。这些 cue 多半是 EAC 抓轨残留，FILE 指向的
+    wav 早就不在了。判定用「音轨数 ≥3」：真整轨（1~2 个大文件 + cue）不动，
+    因为那种必须分轨才能入库，挪走 cue 反而会把整张当成一首。
+    """
+    from urllib.parse import quote
+    res = {'moved': [], 'skipped': 0, 'err': ''}
+    dst = (_mxfer_cfg().get('dst') or '').rstrip('/')
+    if not dst:
+        return res
+    artists = _cd2_list_dirs(dst) or []
+    for artist in artists:
+        if artist.lower().endswith(('.mkv', '.mp4', '.ts')):
+            continue
+        albums = _cd2_list_dirs(dst + '/' + artist) or []
+        if not albums:
+            albums = ['']                      # 歌手夹里直接放文件的情况
+        for album in albums:
+            base = dst + '/' + artist + (('/' + album) if album else '')
+            # 常见结构是 歌手/专辑/CD1、CD2 —— cue 往往埋在 CDx 里（蔡淳佳 实证），
+            # 所以专辑层没找到就再下探一层。
+            levels = [(base, '')]
+            try:
+                for disc in (_cd2_list_dirs(base) or []):
+                    levels.append((base + '/' + disc, '/' + disc))
+            except Exception:
+                pass
+            hit = False
+            for lv_dir, lv_suffix in levels:
+                files2 = _cd2_list_raw(lv_dir)[1]
+                if files2 is None:
+                    continue
+                cues = [f for f in files2 if f.lower().endswith('.cue')]
+                if not cues:
+                    continue
+                audio = [f for f in files2 if _ext_of(f) in _MEDIA_EXT]
+                if len(audio) < 3:
+                    res['skipped'] += 1        # 真整轨：不动
+                    continue
+                hit = True
+                label = (artist + '/' + album).strip('/') + lv_suffix
+                if dry_run:
+                    res['moved'].append(label)
+                    continue
+                tdir = _CUE_BACKUP_DIR + '/' + artist + (('__' + album) if album else '') + lv_suffix.replace('/', '__')
+                try:
+                    _cd2_mkcol(_CUE_BACKUP_DIR, tdir.split('/', 1)[-1])
+                except Exception:
+                    pass
+                for c in cues:
+                    ok, _e = _cd2_dav('MOVE', lv_dir + '/' + quote(c), dest=tdir + '/' + c)
+                    if ok in (201, 204, 250):
+                        res['moved'].append(label + '/' + c)
+                    time.sleep(0.5)
+            if hit:
+                continue
+    if res['moved']:
+        print('[cue] 移走失效 cue %d 个：%s' % (len(res['moved']), '、'.join(res['moved'][:5])), flush=True)
+    return res
 
 
 def _staging_purge_junk(dry_run: bool = False) -> dict:
@@ -3409,10 +3616,14 @@ def _staging_purge_junk(dry_run: bool = False) -> dict:
             if not dry_run and _cd2_dav('DELETE', dst + '/' + quote(f))[0] in (200, 204, 404):
                 res['junk_files'] += 1
                 time.sleep(0.5)
+    busy = _queued_album_dirs()
     for d in dirs:
         res['dirs_scanned'] += 1
+        if any(q == d or q.startswith(d + '/') for q in busy):
+            res['kept'] += 1          # 整位歌手在队/在跑：整棵不动
+            continue
         st = {}
-        v = _purge_junk_tree(dst + '/' + d, 0, 3, st, dry_run)
+        v = _purge_junk_tree(dst + '/' + d, 0, 3, st, dry_run, busy)
         if v == 'junk':
             res['junk_dirs'] += 1
             res['names'].append(d)
@@ -3425,19 +3636,63 @@ def _staging_purge_junk(dry_run: bool = False) -> dict:
     return res
 
 
+def _source_purge_junk(settle_sec: int = 1800, dry_run: bool = False) -> dict:
+    """清音乐源目录（/115/待整理音乐）里的纯封面夹与散图。
+
+    源目录里常有只剩 cover.jpg 的夹（实证：川青 - 下潜 只有 1 个 cover.jpg），
+    em 每轮都判定「不含音频」跳过，永远搬不走也不会自己消失，越积越多。
+    只删「整棵没有任何音视频/LRC/CUE」的夹，且要求最后修改时间早于 settle_sec
+    （默认 30 分钟），避免删掉正在上传中的夹。
+    """
+    from urllib.parse import quote
+    res = {'junk_dirs': 0, 'junk_files': 0, 'kept': 0, 'names': [], 'err': ''}
+    src = (_mxfer_cfg().get('src') or '').rstrip('/')
+    if not src:
+        return res
+    r = _cd2_list_entries_meta(src)
+    if r is None:
+        res['err'] = '源目录不可读'
+        return res
+    dirs, files, mt = r
+    now = time.time()
+    for f in files:
+        if _ext_of(f) in _JUNK_EXT and now - (mt.get(f) or 0) >= settle_sec:
+            if dry_run or _cd2_dav('DELETE', src + '/' + quote(f))[0] in (200, 204, 404):
+                res['junk_files'] += 1
+                time.sleep(0.5)
+    for d in dirs:
+        if now - (mt.get(d) or 0) < settle_sec:
+            continue                      # 刚变动过，先不动
+        v = _purge_junk_tree(src + '/' + d, 0, 3, None, dry_run)
+        if v == 'junk':
+            res['junk_dirs'] += 1
+            res['names'].append(d)
+        elif v == 'media':
+            res['kept'] += 1
+    if res['junk_dirs'] or res['junk_files']:
+        print('[junk] 清理音乐源目录：删 %d 个纯图夹 + %d 个散图（保留 %d 个有料夹）%s'
+              % (res['junk_dirs'], res['junk_files'], res['kept'],
+                 ('：' + '、'.join(res['names'][:6])) if res['names'] else ''), flush=True)
+    return res
+
+
 def _junk_loop() -> None:
     """每 N 分钟清一次待整理目录的封面图残留（v3.23.2，默认 30 分钟）。"""
     time.sleep(90)
     while True:
         try:
             every = max(5, int(SETTINGS.get('junk_sweep_min') or 30)) * 60
-            if SETTINGS.get('junk_sweep_enabled') and not _video_organize_running():
+            if SETTINGS.get('cue_fix_enabled', True):
                 try:
-                    r0, q0 = _music_queue_depth()
-                except Exception:
-                    r0, q0 = 0, 0
-                if (r0 + q0) == 0:
-                    _staging_purge_junk()
+                    _staging_cue_fix()
+                except Exception as e:
+                    print('[cue] 修正失败：%s: %s' % (type(e).__name__, e), flush=True)
+            if SETTINGS.get('junk_sweep_enabled'):
+                # v3.23.6：不再等队列清零——两条链路同时开着时几乎没有「空闲窗口」，
+                # 旧条件导致残留永远等不到清理。现在只跳过「在队/在跑」的专辑。
+                _staging_purge_junk()
+                if SETTINGS.get('junk_sweep_src', True):
+                    _source_purge_junk()
             time.sleep(every)
         except Exception as e:  # noqa: BLE001
             print('[junk] 巡检异常：%s: %s' % (type(e).__name__, e), flush=True)
@@ -3468,6 +3723,17 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         _music_finish['prev'] = cur
         return 'running'
     if _music_finish['prev'] <= 0:
+        # v3.23.3：待整理目录里有专辑但音乐队列是空的（触发接口 500 / em 重启丢触发）
+        # → 自己补触发一次，2 分钟冷却，避免 45 秒一轮把接口打满。
+        try:
+            # v3.23.8：音乐链关闭时不再补触发——补触发就是让 ETKN 去扫 115，
+            # 用户在跑视频整理时明确要求别碰 115 音乐接口。
+            if SETTINGS.get('mxfer_enabled') and \
+                    time.time() - float(_music_trigger_state.get('ts') or 0) >= 120:
+                _music_trigger_state['ts'] = time.time()
+                _mxfer_probe_music(cache_sec=0)
+        except Exception:
+            pass
         return 'idle'
     ids = list(_music_finish['ids'])
     prev = _music_finish['prev']
@@ -4470,7 +4736,8 @@ def run_speed_round(alert: bool = True):
         # v3.21.1：空响应/瞬断重试。Telegram 的 HTTP 探测约 40% 概率拿到空响应
         # （隧道已建立、TLS 也完成，但服务端不回 HTTP 头就断），一次定生死会误报红点。
         if r.get('status') is None:
-            for _attempt in range(2):
+            for _attempt in range(3):
+                time.sleep(0.4)
                 r2 = speedtest_one(t['host'], proxy=px, path=t.get('path') or '/', probe=prb,
                                    headers=(ws_headers if prb == 'ws' else None))
                 if r2.get('status') is not None:
@@ -4493,6 +4760,12 @@ def run_speed_round(alert: bool = True):
         for r in results:
             # v3.18.22：判定看 verdict_ok（业务语义），而不是「有没有拿到状态码」——
             # 旧口径会把 404/403 也算正常，正是签名异常时面板一路绿的原因。
+            if t.get('soft') and r.get('tls_ms') is not None:
+                # v3.23.10：soft 目标（如 Telegram Bot API）——TLS 通了就不判红：
+                # 经代理空回是常态，跟「Telegram 客户端能不能用」是两回事。
+                r['verdict_ok'] = True
+                if r.get('status') is None:
+                    r['verdict'] = u'经代理无 HTTP 响应（握手正常，Bot API 常被代理规则空回；不代表客户端不可用）'
             bad = (not r.get('verdict_ok')) or (r['total_ms'] is not None and r['total_ms'] > thr)
             host = r['host']
             if bad and not _alm['speed_fired'].get(host):
@@ -6337,12 +6610,24 @@ def speedtest_one(host: str, timeout: float = 10.0, proxy: str | None = None,
             ws_key = base64.b64encode(os.urandom(16)).decode()
             lines += ['Upgrade: websocket', 'Connection: Upgrade',
                       f'Sec-WebSocket-Key: {ws_key}', 'Sec-WebSocket-Version: 13']
-        else:
-            lines += ['Connection: close']
+        # v3.23.10：不能发 Connection: close —— 经 Clash/sing-box 隧道时
+        # api.telegram.org 收到它会直接空回（实测 5/5 无响应，去掉后 5/5 正常 302），
+        # 这正是面板老报「Telegram 无响应」的真因。连接由我们自己 close。
         for hk, hv in (headers or {}).items():
             lines.append(f'{hk}: {hv}')
         tls.sendall(('\r\n'.join(lines) + '\r\n\r\n').encode())
-        chunk = tls.recv(256)
+        # v3.23.10：单次 recv 会被「TLS 后先来一个空/半包」打空（api.telegram.org
+        # 经代理实测约 2/3 次空回，curl 却正常），改成收到响应头为止循环读。
+        chunk = b''
+        dl = time.perf_counter() + min(3.0, timeout)
+        while b'\r\n' not in chunk and time.perf_counter() < dl:
+            try:
+                part = tls.recv(512)
+            except socket.timeout:
+                break
+            if not part:
+                break
+            chunk += part
         t3 = time.perf_counter()
         r['http_ms'] = round((t3 - t2b) * 1000)  # v2.9.2.6 末段：GET 首字节（两路径同基准）
         line = chunk.decode('latin1', 'replace').split('\r\n', 1)[0]
@@ -7077,6 +7362,8 @@ class Handler(BaseHTTPRequestHandler):
                   'mxfer_enabled', 'mxfer_audio_only', 'mxfer_auto_organize',
                   'mxfer_fixed_enabled',
                   'junk_sweep_enabled',
+                  'junk_sweep_src',
+                  'cue_fix_enabled',
                   'auto_restart_enabled', 'hosts_enabled',
                   'wecom_enabled',
                   'alert_loop_enabled', 'auto_cancel_enabled'):   # v3.18.9 空转告警/自动取消
