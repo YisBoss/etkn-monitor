@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.2'
+VERSION = 'v3.22.3'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -3907,6 +3907,17 @@ ORGANIZE_PREFIXES = ('网盘整理', '刮削入库', '手动整理网盘文件')
 # 手动整理/网盘整理=流程任务（succeeded_count 恒 1=流程成功，取证 16/20 例全为 1）
 INGEST_PREFIXES = ('刮削入库',)
 FLOW_PREFIXES = ('手动整理网盘文件', '网盘整理')
+# v3.22.3：音乐整理任务是独立一类（display_title 形如「音乐整理 · 待整理音乐收尾」，
+# parameters.task_key=organize-music），原口径三个前缀都不含它 → 清空卡永远 0 任务、
+# 而且音乐还在排队时就被判「已清空」。这里单列一类，不进视频入库口径。
+MUSIC_PREFIXES = ('音乐整理',)
+
+
+def _is_music_task(t: dict) -> bool:
+    params = t.get('parameters') or {}
+    if params.get('task_key') == 'organize-music' or params.get('module_key') == 'organize-music':
+        return True
+    return (t.get('display_title') or '').startswith(MUSIC_PREFIXES)
 STALL_GRACE_MIN = 30          # 大文件宽限阈值（分钟）
 STALL_GRACE_RUNTIME_MIN = 60  # 触发宽限的运行时长下限（分钟）
 
@@ -4013,14 +4024,17 @@ def check_organize_running(now=None):
 
     if SETTINGS['push_enabled'] and SETTINGS['alert_finish_enabled']:
         nq = -1                               # -1=本轮排队数未知（未取/取失败）
+        mus_now = [t for t in items if _is_music_task(t)]
+        mq_now = 0
         if not cur:
             s3, b3 = api_get(f'/api/workflows?status=queued&limit={PAGE}&offset=0')
             if s3 == 200 and isinstance(b3, dict):
                 qitems = b3.get('items') or []
                 nq = sum(1 for t in qitems
                          if (t.get('display_title') or '').startswith(ORGANIZE_PREFIXES))
+                mq_now = sum(1 for t in qitems if _is_music_task(t))
         total_prev = len(prev) + _organize_state['prev_queued']
-        total_cur = len(cur) + max(nq, 0)
+        total_cur = len(cur) + len(mus_now) + max(nq, 0) + mq_now
         known = bool(cur) or nq >= 0          # 排队数未知时不评估，防误报清空
         if (batch['active'] and known and total_cur == 0
                 and (total_prev > 0 or _organize_state.get('pending_clear')
@@ -4057,6 +4071,15 @@ def check_organize_running(now=None):
                         if fin is None or fin < w0 or fin > now:
                             continue
                         ttl = t.get('display_title') or ''
+                        if _is_music_task(t):
+                            _fc = flow_cnt.setdefault('音乐', [0, 0, 0])
+                            if st in ('succeeded', 'partial'):
+                                _fc[0] += 1
+                            elif st == 'failed':
+                                _fc[1] += 1
+                            else:
+                                _fc[2] += 1
+                            continue
                         if not ttl.startswith(ORGANIZE_PREFIXES):
                             continue
                         # v2.5.5 口径修复：入库语义（刮削入库）才计任务/媒体；
@@ -4171,7 +4194,8 @@ def check_organize_running(now=None):
                 return s
             flow_bits = [_fbit(k, v[0], v[1], v[2])
                          for k, v in (('手动整理', batch['flow'].get('手动', (0, 0, 0))),
-                                      ('网盘整理', batch['flow'].get('网盘', (0, 0, 0))))
+                                      ('网盘整理', batch['flow'].get('网盘', (0, 0, 0))),
+                                      ('音乐整理', batch['flow'].get('音乐', (0, 0, 0))))
                          if any(v)]
             _mbad = 0 if scope == 'ok' else batch['m_bad']
             _fail_bits = f'失败 {f_show}'
@@ -4179,7 +4203,11 @@ def check_organize_running(now=None):
                 _fail_bits += f' · 媒体失败 {_mbad}'
             if c_show:
                 _fail_bits += f' · 取消 {c_show}'
-            lines.append(f'本批入库：{batch["done"]} 任务 · {batch["m_ok"]} 媒体 · {_fail_bits}')
+            _mcnt = batch['flow'].get('音乐', (0, 0, 0))
+            if not batch['done'] and not batch['m_ok'] and (_mcnt[0] or _mcnt[1] or _mcnt[2]):
+                lines.append(f'本批入库：0 视频任务 · 0 媒体（本批只有音乐整理，见下行）· {_fail_bits}')
+            else:
+                lines.append(f'本批入库：{batch["done"]} 任务 · {batch["m_ok"]} 媒体 · {_fail_bits}')
             if flow_bits:
                 lines.append('流程任务：' + ' · '.join(flow_bits))
             if batch['started_at']:
@@ -4191,6 +4219,12 @@ def check_organize_running(now=None):
                          f'刮削 排{qq}/行{qr} · 网盘 排{nq2}/行{nr}')
             lines.append('　　　　　'
                          f'共享 排{sq}/行{sr} · 追剧 排{wq}/行{wr}')
+            _mflow = batch['flow'].get('音乐', (0, 0, 0))
+            if any(_mflow) or mus_now or mq_now:
+                lines.append(f'音乐整理：本批 {_mflow[0]} 专辑'
+                             + (f'·失败 {_mflow[1]}' if _mflow[1] else '')
+                             + (f'·取消 {_mflow[2]}' if _mflow[2] else '')
+                             + f'　当前 排{mq_now}/行{len(mus_now)}')
             if batch['failed'] and scope != 'ok':
                 lines.append(f"⚠ 本批 {batch['failed']} 个失败，可在面板任务统计页查看并重试")
                 # v2.8.13：失败明细汇总进卡（≤5 条逐行「标题｜阶段｜原因」，超出折叠计数）
