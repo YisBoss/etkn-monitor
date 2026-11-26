@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.5'
+VERSION = 'v3.22.7'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -3020,6 +3020,7 @@ def _mxfer_watch_music(run_ids: list) -> None:
         lines.append('%d 秒后转移下一批（源目录还有内容就继续）' % c['delay'])
     _mxfer_push('mxfer', '音乐整理完成', lines, 'green' if not failed else 'yellow')
     _mxfer_state['awaiting'] = None
+    _music_finish['prev'] = 0          # 本批已由音乐转移自己推过卡，通用监听别重复
     _mxfer_state['last_counts'] = dict(_mxfer_state.get('last_counts') or {}, music_failed=failed)
     # 有失败 → 先把待整理目录里剩下的再交给音乐整理试一次，不急着搬新货
     if failed:
@@ -3155,6 +3156,203 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
     finally:
         _mxfer_state['running'] = False
         _mxfer_state['last'] = time.time()
+
+
+def _music_active_ids() -> list:
+    """当前 running/queued 的音乐整理 run id 列表（通用「音乐整理完成」监听用）。"""
+    out = []
+    for state in ('running', 'queued'):
+        off = 0
+        while off < 300:
+            code, body = api_get(f'/api/workflows?status={state}&limit={PAGE}&offset={off}')
+            if code != 200 or not isinstance(body, dict):
+                break
+            items = body.get('items') or []
+            for it in items:
+                params = it.get('parameters') or {}
+                if (params.get('task_key') == 'organize-music'
+                        or params.get('module_key') == 'organize-music'
+                        or (it.get('display_title') or '').startswith('音乐整理')):
+                    try:
+                        out.append(int(it.get('workflow_run_id') or it.get('id')))
+                    except Exception:
+                        pass
+            if len(items) < PAGE:
+                break
+            off += PAGE
+    return out
+
+
+_music_finish = {'prev': 0, 'ids': [], 't0': 0.0}
+_MUSIC_FAIL_FILE = '/app/data/music_fail.json'
+_music_fail = {'items': {}, 'alerted': {}}
+
+
+def _music_fail_load() -> None:
+    try:
+        with open(_MUSIC_FAIL_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _music_fail['items'] = d.get('items') or {}
+            _music_fail['alerted'] = d.get('alerted') or {}
+    except Exception:
+        pass
+
+
+def _music_fail_save() -> None:
+    try:
+        tmp = _MUSIC_FAIL_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_music_fail, f, ensure_ascii=False)
+        os.replace(tmp, _MUSIC_FAIL_FILE)
+    except Exception as e:
+        print('[music_done] 失败台账写盘失败：%s' % e, flush=True)
+
+
+def _music_err_text(err: str) -> str:
+    """把 ETKN 的英文/内部错误翻译成用户看得懂的一句话。"""
+    e = (err or '').lower()
+    if 'could not recover a parent id' in e or '目录详情未包含目标目录' in (err or ''):
+        return '115 目录列表暂时不一致（115 侧刚移动/缓存未落定），一般自动重试就能过'
+    if 'lyric' in e or '歌词源文件已变化' in (err or ''):
+        return '整理途中目录内容变了（多半是视频整理或转移同时动了这个目录），重试一般可过'
+    if '文件不存在或已删除' in (err or '') or 'not exist' in e or 'not found' in e:
+        return '源文件已不在 115 待整理目录（可能被别的流水线搬走了）'
+    if '访问上限' in (err or '') or '405' in e or 'too many' in e or 'rate' in e:
+        return '115 接口限流，等一会儿重试'
+    if 'timeout' in e or 'timed out' in e:
+        return '115 请求超时，网络或 115 侧慢，重试即可'
+    return (err or '未知错误')[:80]
+
+
+def _music_fail_note(key: str, err) -> None:
+    """记一次失败/成功。err 为 None 表示该专辑这次成功了，清账。"""
+    key = (key or '').strip()[:120]
+    if not key:
+        return
+    items = _music_fail['items']
+    if err is None:
+        if items.pop(key, None) is not None:
+            _music_fail_save()
+        return
+    cur = items.get(key) or {'n': 0}
+    cur['n'] = int(cur.get('n') or 0) + 1
+    cur['ts'] = int(time.time())
+    cur['err'] = (err or '')[:200]
+    items[key] = cur
+    _music_fail_save()
+
+
+def _music_finish_tick(dry_run: bool = False) -> str:
+    """跑一轮「音乐整理完成」判定（_music_finish_loop 每 45 秒调一次）。
+
+    为什么独立于音乐转移：专辑可能来自 MoviePilot、手工投放、或 em 重启丢了 watch 线程
+    （2026-11-26 实证：重启后整批 33 张跑完，一张「完成」卡都没推）。这里自己盯全局队列，
+    只要音乐队列归零就收尾，不依赖是谁触发的。dry_run=True 只算不推（自检用）。
+    """
+    try:
+        run, que = _music_queue_depth()
+    except Exception:
+        return 'err'
+    cur = run + que
+    if cur > 0:
+        if _music_finish['prev'] <= 0:
+            _music_finish.update({'ids': [], 't0': time.time()})
+        try:
+            for rid in _music_active_ids():
+                if rid not in _music_finish['ids']:
+                    _music_finish['ids'].append(rid)
+        except Exception:
+            pass
+        _music_finish['prev'] = cur
+        return 'running'
+    if _music_finish['prev'] <= 0:
+        return 'idle'
+    ids = list(_music_finish['ids'])
+    prev = _music_finish['prev']
+    t0 = _music_finish['t0'] or time.time()
+    _music_finish.update({'prev': 0, 'ids': [], 't0': 0.0})
+    if _mxfer_state.get('awaiting'):
+        return 'skip-mxfer'          # 音乐转移自己的 watcher 会推，别重复
+    ok = failed = 0
+    flist = []                       # [(专辑名, 原因)]
+    for rid in ids[:80]:
+        try:
+            code, body = api_get(f'/api/workflows/{rid}')
+        except Exception:
+            continue
+        if code != 200 or not isinstance(body, dict):
+            continue
+        st = body.get('status') or ''
+        title = ''
+        err = ''
+        for it in (body.get('items') or []):
+            title = (it.get('display_title') or it.get('input', {}).get('title') or '').strip()
+            err = it.get('last_error') or it.get('failure_summary') or ''
+            if title or err:
+                break
+        title = (title or body.get('display_title') or '任务 %s' % rid).replace('音乐整理 · ', '')[:24]
+        if st == 'succeeded':
+            ok += 1
+            _music_fail_note(title, None)
+        elif st in ('failed', 'cancelled'):
+            failed += 1
+            flist.append((title, err))
+            if st == 'failed':
+                _music_fail_note(title, err)
+        else:
+            ok += 1
+    mins = max(1, int((time.time() - t0) // 60))
+    lines = ['本批 %d 张专辑：成功 %d · 失败 %d · 用时 %d 分' % (len(ids) or prev, ok, failed, mins)]
+    if flist:
+        shown = '、'.join(t for t, _ in flist[:3])
+        lines.append('失败：' + shown + ('…' if len(flist) > 3 else ''))
+        reason = _music_err_text(flist[0][1])
+        lines.append('主要原因：' + reason)
+        if any((_music_fail['items'].get(t) or {}).get('n', 0) >= 2 for t, _ in flist):
+            lines.append('其中有的专辑已重复失败 2 次以上，115 侧可能有残留空目录，必要时到 ETKN 任务中心手动删掉重放')
+        lines.append('失败专辑仍留在待整理目录，下次触发音乐整理会自动重试')
+    else:
+        lines.append('音乐整理队列已清空，专辑已按模板归档到 115 音乐目录并生成本地 STRM')
+    if not dry_run:
+        _mxfer_push('music_done', '音乐整理完成', lines, 'green' if not failed else 'yellow')
+    print('[music_done] 队列清零：%d 张，成功 %d，失败 %d' % (len(ids), ok, failed), flush=True)
+
+    # 连续失败升级：同一张专辑累计失败 3 次且 6 小时内没提醒过 → 单推一张告警
+    try:
+        now = time.time()
+        hot = []
+        for t, e in flist:
+            rec = _music_fail['items'].get(t) or {}
+            n = int(rec.get('n') or 0)
+            if n >= 3:
+                last = float((_music_fail['alerted'].get(t) or 0))
+                if now - last > 6 * 3600:
+                    _music_fail['alerted'][t] = int(now)
+                    hot.append((t, n, rec.get('err') or e))
+        if hot:
+            _music_fail_save()
+            hl = ['这些专辑已连续失败 3 次以上，em 每次都会自动重试，但反复失败通常是 115 侧目录残留或文件本身有问题：']
+            for t, n, e in hot[:5]:
+                hl.append('· %s（%d 次）：%s' % (t, n, _music_err_text(e)[:40]))
+            hl.append('建议：到 115「媒体库-ETKN/待整理目录」看该专辑目录是否为空壳；空壳直接删掉，音乐文件重新放一份即可')
+            if not dry_run:
+                _mxfer_push('music_fail_alert', '音乐整理连续失败', hl, 'yellow')
+            print('[music_done] 连续失败告警：%d 张' % len(hot), flush=True)
+    except Exception as e:
+        print('[music_done] 失败升级异常：%s' % e, flush=True)
+    return 'done:%d/%d' % (ok, failed)
+
+
+def _music_finish_loop() -> None:
+    """每 45 秒跑一次 _music_finish_tick，异常不外抛。"""
+    _music_fail_load()
+    while True:
+        try:
+            _music_finish_tick()
+        except Exception as e:
+            print('[music_done] 监听异常：%s: %s' % (type(e).__name__, e), flush=True)
+        time.sleep(45)
 
 
 def _mxfer_loop() -> None:
@@ -3511,7 +3709,7 @@ def _auto_restart_etkn() -> tuple:
         return False, str(e)[:120]
 
 
-def _auto_stall_handler(rid, c) -> None:
+def _auto_stall_handler(rid, c, kind: str = 'org') -> None:
     """静止告警触发时的自动处置（设置 auto_restart_enabled 开启才动手）：
     观察期（重启后 10 分钟）内再静止 → 升级告警不再动手；否则按护栏 restart。"""
     if not (SETTINGS['push_enabled'] and SETTINGS['auto_restart_enabled']):
@@ -3537,9 +3735,18 @@ def _auto_stall_handler(rid, c) -> None:
     s, b = api_post(f'/api/workflows/{rid}/cancel')
     if s == 200 and isinstance(b, dict) and b.get('cancelled'):
         _loop_cancel_state['done'].add(rid)
+        tail = '取消后队列归零，下一轮整理会重新派发；若同一目录再卡同一位置，需查 115 限速/接口'
+        if kind == 'music':
+            tail = '取消后已立即重新排队这张专辑（若反复卡同一张，查 115 限速/目录残留）'
+            try:
+                r = _mxfer_trigger_music()
+                if isinstance(r, dict) and r.get('ok'):
+                    tail += '，本次新排 %s 张、已在队 %s 张' % (r.get('queued'), r.get('existing'))
+            except Exception as e:
+                tail += '，但重新排队失败：%s' % e
         _alert_push('auto_cancel', '已自动取消静止任务', [
             f'任务 #{rid}「{(c or {}).get("title", "")[:40]}」长时间无日志输出，已直接取消',
-            '取消后队列归零，下一轮整理会重新派发；若同一目录再卡同一位置，需查 115 限速/接口',
+            tail,
             f'任务 ID：{rid}'], tcolor='green')
         return
     if why:
@@ -4194,6 +4401,21 @@ def check_organize_running(now=None):
         info = _log_last_time(rid)
         c['last_at'] = info[0] if info else None
 
+    # v3.22.7：音乐整理任务同样纳入静止告警。此前只挑 ORGANIZE_PREFIXES（网盘整理/刮削入库/
+    # 手动整理网盘文件），音乐任务标题是「音乐整理 · 歌手 - 专辑」→ 64 分钟卡住也不报警。
+    mcur = {}
+    for t in items:
+        if not _is_music_task(t):
+            continue
+        cnt = ((t.get('succeeded_count') or 0) + (t.get('failed_count') or 0)
+               + (t.get('active_count') or 0))
+        mcur[t['id']] = {'title': t.get('display_title') or '', 'item': t.get('item_count') or 0,
+                         'ok': t.get('succeeded_count') or 0, 'bad': t.get('failed_count') or 0,
+                         'cnt': cnt, 'started_at': t.get('started_at') or ''}
+    for rid, c in mcur.items():
+        info = _log_last_time(rid)
+        c['last_at'] = info[0] if info else None
+
     prev = _organize_state['snap']
     gone = [rid for rid in prev if rid not in cur]
 
@@ -4490,9 +4712,12 @@ def check_organize_running(now=None):
         a_que = sum((by_kind.get(k) or {}).get('queued', 0) for k in ('网盘整理', '刮削入库', '手动整理网盘文件'))
         a_shr = (by_kind.get('共享登记') or {}).get('running', 0)
         qline = f'当前队列：运行 {a_run} · 排队 {a_que}（共享登记 {a_shr}）'
-        for rid, c in cur.items():
+        _msnap = _organize_state.setdefault('msnap', {})
+        stalls = [(rid, c, prev) for rid, c in cur.items()]
+        stalls += [(rid, c, _msnap) for rid, c in mcur.items()]   # v3.22.7 音乐任务一起盯
+        for rid, c, prev_m in stalls:
             last_iso = c.get('last_at')
-            old = prev.get(rid)
+            old = prev_m.get(rid)
             if last_iso:                                  # 主判据：日志尾时间变化=有推进
                 advanced = (old is None) or (old.get('last_at') != last_iso)
             else:                                         # 回退：计数快照对比
@@ -4523,16 +4748,20 @@ def check_organize_running(now=None):
                 if need:
                     _organize_state['stall_last_push'][rid] = now_ts
                     remain = max(0, c['item'] - c['ok'] - c['bad'])
-                    _alert_push('stall', '整理任务静止', [
+                    _is_mus = rid in mcur
+                    _alert_push('stall', '音乐整理静止' if _is_mus else '整理任务静止', [
                         f'任务 #{rid}「{c["title"][:40]}」已静止 {int(still_min)} 分钟',
                         f'进度 {c["ok"]}/{c["item"]}（剩 {remain}）· 最后推进 {_fmt_hhmm(last_iso)}',
                         qline,
-                        '建议：查最后推进时间前后是否卡在 TMDB 外呼；必要时取消重派或重启容器'],
+                        ('建议：115 可能在限速/目录列表不一致；em 会自动取消并重排这张专辑'
+                         if _is_mus else
+                         '建议：查最后推进时间前后是否卡在 TMDB 外呼；必要时取消重派或重启容器')],
                         buttons=_card_buttons())
-                    _auto_stall_handler(rid, c)   # v2.7 五：告警后自动处置（开关+护栏内）
+                    _auto_stall_handler(rid, c, 'music' if _is_mus else 'org')   # v2.7 五：告警后自动处置（开关+护栏内）
             else:
                 _organize_state['stall_fired'].pop(rid, None)
                 _organize_state['stall_last_push'].pop(rid, None)
+        _organize_state['msnap'] = mcur
 
     # ---- v3.18.7 空转告警（重跑轮次判据）----
     # 与静止告警互补：静止判「日志不推进」，空转判「日志在刷但原地打转」。
@@ -7371,6 +7600,7 @@ def main():
     threading.Thread(target=_feed_loop, daemon=True).start()   # v2.9.3 喂料兜底轮询（修死锁）
     threading.Thread(target=_xfer_loop, daemon=True).start()        # v3.18.27 定时转移（独立）
     threading.Thread(target=_mxfer_loop, daemon=True).start()       # v3.22.0 音乐定时转移（独立）
+    threading.Thread(target=_music_finish_loop, daemon=True).start()  # v3.22.5 音乐整理完成监听（全局队列归零即收尾）
     threading.Thread(target=_qb_loop, daemon=True).start()          # v3.19.0 qB 队列轮换（内置）
     try:                                                            # v3.20.0 链路监控（RN/103）
         import vps_monitor as _vpsmod
