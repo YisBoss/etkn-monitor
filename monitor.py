@@ -3303,6 +3303,12 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         else:
             ok += 1
     mins = max(1, int((time.time() - t0) // 60))
+    retry_wait = 0
+    if flist:
+        _r0 = flist[0][1] or ''
+        # 405 后 ETKN 会把 get_info 冷却 300 秒（_BACKEND_FAILURE_COOLDOWN_SECONDS），
+        # 这窗口里重试必再失败，所以要等够 6 分钟。
+        retry_wait = 360 if ('parent id' in _r0.lower() or '目录详情' in _r0) else 60
     lines = ['本批 %d 张专辑：成功 %d · 失败 %d · 用时 %d 分' % (len(ids) or prev, ok, failed, mins)]
     if flist:
         shown = '、'.join(t for t, _ in flist[:3])
@@ -3311,7 +3317,7 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         lines.append('主要原因：' + reason)
         if any((_music_fail['items'].get(t) or {}).get('n', 0) >= 2 for t, _ in flist):
             lines.append('其中有的专辑已重复失败 2 次以上，115 侧可能有残留空目录，必要时到 ETKN 任务中心手动删掉重放')
-        lines.append('失败专辑仍留在待整理目录，下次触发音乐整理会自动重试')
+        lines.append('失败专辑仍留在待整理目录，em 约 %d 分钟后自动补一轮' % max(1, retry_wait // 60))
     else:
         lines.append('音乐整理队列已清空，专辑已按模板归档到 115 音乐目录并生成本地 STRM')
     if not dry_run:
@@ -3325,17 +3331,21 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         try:
             now_ts = time.time()
             retryable = any(int((_music_fail['items'].get(t) or {}).get('n') or 0) < 3 for t, _ in flist)
-            if retryable and now_ts - float(_music_finish.get('retry_ts') or 0) > 600:
-                r = _mxfer_trigger_music()
-                if isinstance(r, dict) and r.get('ok'):
-                    q = int(r.get('queued') or 0) + int(r.get('existing') or 0)
-                    if q > 0:
-                        _music_finish['retry_ts'] = now_ts
-                        print('[music_done] 失败自动补一轮：%d 张' % q, flush=True)
-                        _mxfer_push('music_retry', '音乐整理失败已自动补一轮', [
-                            '本批 %d 张失败，已重新排进音乐整理队列（%d 张）' % (len(flist), q),
-                            '失败原因：' + _music_err_text(flist[0][1]),
-                            '同一张连续 3 次失败后 em 不再自动补，改发告警'], 'yellow')
+            if retryable and now_ts - float(_music_finish.get('retry_ts') or 0) > 240:
+                _music_finish['retry_ts'] = now_ts
+
+                def _retry_later(wait_s: float, n_fail: int) -> None:
+                    time.sleep(wait_s)
+                    try:
+                        r = _mxfer_trigger_music()
+                        q = (int(r.get('queued') or 0) + int(r.get('existing') or 0)) \
+                            if isinstance(r, dict) and r.get('ok') else 0
+                        print('[music_done] 延迟补跑(%ds)：本批失败 %d 张，重排 %d 张' % (wait_s, n_fail, q), flush=True)
+                    except Exception as e:  # noqa: BLE001
+                        print('[music_done] 延迟补跑失败：%s' % e, flush=True)
+
+                threading.Thread(target=_retry_later, args=(retry_wait, len(flist)), daemon=True).start()
+                print('[music_done] %d 张失败，%d 秒后自动补一轮' % (len(flist), retry_wait), flush=True)
         except Exception as e:
             print('[music_done] 自动补跑失败：%s' % e, flush=True)
 
