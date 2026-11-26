@@ -3318,6 +3318,27 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         _mxfer_push('music_done', '音乐整理完成', lines, 'green' if not failed else 'yellow')
     print('[music_done] 队列清零：%d 张，成功 %d，失败 %d' % (len(ids), ok, failed), flush=True)
 
+    # v3.22.7 失败自动补一轮：失败专辑仍在待整理目录里，重扫一次多半能过
+    # （19:02 那批 7 张全是「115 目录详情未包含目标目录」，重扫后正常入库）。
+    # 连续失败 3 次的不再自动补，交给下面的升级告警，避免无限空转。
+    if flist and not dry_run:
+        try:
+            now_ts = time.time()
+            retryable = any(int((_music_fail['items'].get(t) or {}).get('n') or 0) < 3 for t, _ in flist)
+            if retryable and now_ts - float(_music_finish.get('retry_ts') or 0) > 600:
+                r = _mxfer_trigger_music()
+                if isinstance(r, dict) and r.get('ok'):
+                    q = int(r.get('queued') or 0) + int(r.get('existing') or 0)
+                    if q > 0:
+                        _music_finish['retry_ts'] = now_ts
+                        print('[music_done] 失败自动补一轮：%d 张' % q, flush=True)
+                        _mxfer_push('music_retry', '音乐整理失败已自动补一轮', [
+                            '本批 %d 张失败，已重新排进音乐整理队列（%d 张）' % (len(flist), q),
+                            '失败原因：' + _music_err_text(flist[0][1]),
+                            '同一张连续 3 次失败后 em 不再自动补，改发告警'], 'yellow')
+        except Exception as e:
+            print('[music_done] 自动补跑失败：%s' % e, flush=True)
+
     # 连续失败升级：同一张专辑累计失败 3 次且 6 小时内没提醒过 → 单推一张告警
     try:
         now = time.time()
