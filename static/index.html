@@ -667,7 +667,9 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>音乐原文件夹（115）<span class="why">CD2 WebDAV 路径，专门放待整理的音乐专辑（别和视频源目录共用）</span></label><input type="text" id="cfgMXSrc" style="max-width:340px" placeholder="/115/待整理音乐"></div>
         <div class="setrow"><label>音乐目标文件夹（115）<span class="why">必须是 ETKN 的「待整理目录」——音乐整理只认这里</span></label><input type="text" id="cfgMXDst" style="max-width:340px" placeholder="/115/媒体库-ETKN/待整理目录"></div>
         <div class="setrow"><label>每次转移数量<span class="why">文件夹 + 文件合计（例：3 个专辑夹 + 1 个 cue = 4）</span></label><div class="setbox"><input type="number" id="cfgMXBatch" min="1" style="max-width:120px"><span class="sub">项 / 批</span></div></div>
-        <div class="setrow"><label>转移时间间隔<span class="why">每 N 分钟搬一批（0=不定时）</span></label><div class="setbox"><input type="number" id="cfgMXIv" min="0" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnMusicXferRun" onclick="musicXferRunNow()">立即转移一次</button></div></div>
+        <div class="setrow"><label>转移方式<span class="why">跟随整理＝音乐整理跑完再搬下一批（推荐，不会空等也不会撞车）；固定间隔＝按分钟数硬搬</span></label><div class="setbox"><select id="cfgMXMode" style="max-width:200px"><option value="follow">跟随音乐整理结束</option><option value="interval">固定时间间隔</option></select></div></div>
+        <div class="setrow"><label>整理结束后等几秒再搬<span class="why">仅在「跟随音乐整理结束」时生效：整理一结束就推送结果，然后按这个秒数搬下一批</span></label><div class="setbox"><input type="number" id="cfgMXDelay" min="0" max="600" style="max-width:120px"><span class="sub">秒</span></div></div>
+        <div class="setrow"><label>固定间隔 / 兜底间隔<span class="why">固定模式=每 N 分钟一批；跟随模式=整理触发失败或卡住时，最多等 N 分钟再试（0=只用事件驱动）</span></label><div class="setbox"><input type="number" id="cfgMXIv" min="0" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnMusicXferRun" onclick="musicXferRunNow()">立即转移一次</button></div></div>
         <div class="setrow"><label>只搬含音频的文件夹<span class="why">开=扫到音频/歌词/整轨才搬，防止视频剧集误入音乐源；关=源目录内全部搬</span></label><label class="switch"><input type="checkbox" id="cfgMXAudio"><span class="slider"></span></label></div>
         <div class="setrow"><label>搬完自动触发音乐整理<span class="why">强烈建议开：不触发的话音频躺在待整理目录，视频整理一跑会被当「非视频」移入未识别并删根</span></label><label class="switch"><input type="checkbox" id="cfgMXAuto"><span class="slider"></span></label></div>
         <div class="setrow"><label>静置保护<span class="why">最近 N 秒内还在变动的条目本轮不搬，防搬半截（0=关）</span></label><input type="number" id="cfgMXSettle" min="0" style="max-width:120px"></div>
@@ -1385,7 +1387,9 @@ async function cfgLoad(){
     document.getElementById('cfgMXSrc').value=d.mxfer_src_dir||'';
     document.getElementById('cfgMXDst').value=d.mxfer_dst_dir||'';
     document.getElementById('cfgMXBatch').value=d.mxfer_batch_limit??10;
-    document.getElementById('cfgMXIv').value=d.mxfer_interval_min??30;
+    document.getElementById('cfgMXMode').value=d.mxfer_mode||'follow';
+    document.getElementById('cfgMXDelay').value=d.mxfer_trigger_delay??10;
+    document.getElementById('cfgMXIv').value=d.mxfer_interval_min??10;
     document.getElementById('cfgMXSettle').value=d.mxfer_settle_seconds??60;
     document.getElementById('cfgMXAudio').checked=d.mxfer_audio_only!==false;
     document.getElementById('cfgMXAuto').checked=d.mxfer_auto_organize!==false;
@@ -1491,6 +1495,8 @@ async function cfgSave(){
         mxfer_src_dir:document.getElementById('cfgMXSrc').value.trim(),
         mxfer_dst_dir:document.getElementById('cfgMXDst').value.trim(),
         mxfer_batch_limit:Math.max(1,+document.getElementById('cfgMXBatch').value||10),
+        mxfer_mode:document.getElementById('cfgMXMode').value||'follow',
+        mxfer_trigger_delay:Math.max(0,Math.min(600,+document.getElementById('cfgMXDelay').value||0)),
         mxfer_interval_min:Math.max(0,+document.getElementById('cfgMXIv').value||0),
         mxfer_settle_seconds:Math.max(0,+document.getElementById('cfgMXSettle').value||0),
         mxfer_audio_only:document.getElementById('cfgMXAudio').checked,
@@ -1953,11 +1959,12 @@ function mxferStatRender(t){
   if(!t){el.textContent='—';return;}
   const map={ok:'成功',empty:'源目录没有音乐',busy:'上一轮进行中',skip:'全部跳过（源已不存在）',fail:'失败（见推送）',err:'源目录不可读',nocfg:'未配置源/目标目录',samecfg:'源与目标相同'};
   const parts=[];
+  const follow=(t.mode||'follow')==='follow';
   if(t.running)parts.push('⏳ 正在转移');
+  else if(t.awaiting)parts.push('🎵 音乐整理进行中（'+(t.awaiting.runs||[]).length+' 个任务），跑完推送并 '+(t.delay||0)+' 秒后继续');
   else if(t.enabled===false)parts.push('音乐转移开关已关闭');
-  else if(t.interval_min>0&&t.next_ts)parts.push('下一轮 '+_fmtTs(t.next_ts));
-  else if(t.interval_min>0)parts.push('定时已启动');
-  else parts.push('未开启定时');
+  else if(t.next_ts)parts.push('下一批 '+_fmtTs(t.next_ts)+(follow?'（跟随整理）':'（固定间隔）'));
+  else parts.push(follow?'等待整理结束后继续':'已启动');
   if(t.last_ts)parts.push('上次 '+_fmtTs(t.last_ts)+' · '+(map[t.last_status]||t.last_status||'—'));
   const c=t.last_counts||{};
   if(c.total)parts.push('上批 '+c.dirs+' 夹 + '+c.files+' 文件'+(c.not_music?('（跳过 '+c.not_music+' 个非音乐夹）'):''));

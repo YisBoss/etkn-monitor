@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.0'
+VERSION = 'v3.22.2'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -227,7 +227,9 @@ SETTINGS_DEFAULTS = {
     'mxfer_src_dir': '',           # 音乐源目录（CD2 WebDAV 路径，如 /115/待整理音乐）
     'mxfer_dst_dir': '',           # 音乐目标目录（必须是 ETKN 的 115 待整理目录）
     'mxfer_batch_limit': 10,       # 每批转移数量（文件夹+散文件合计）
-    'mxfer_interval_min': 30,      # 转移间隔（分钟）
+    'mxfer_mode': 'follow',        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
+    'mxfer_trigger_delay': 10,     # 音乐整理结束后多少秒再搬下一批
+    'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
     'mxfer_settle_seconds': 60,    # 静置保护：最近 N 秒仍在变动的条目本轮跳过
     'mxfer_audio_only': True,      # 只搬含音频的文件夹（防视频剧集混进音乐源）
     'mxfer_auto_organize': True,   # 搬完立即触发「音乐整理」
@@ -442,6 +444,7 @@ def settings_load():
               'feed_settle_seconds',
               'xfer_batch_limit', 'xfer_interval_min', 'xfer_settle_seconds',
               'mxfer_batch_limit', 'mxfer_interval_min', 'mxfer_settle_seconds',
+              'mxfer_trigger_delay',
               'qb_slots', 'qb_interval_min',
               'vps_poll_min', 'vps_test_mb', 'vps_test_conc',
               'relay_min_quota'):        # v2.9.20
@@ -451,6 +454,8 @@ def settings_load():
                 SETTINGS[k] = v
         except Exception:
             SETTINGS[k] = SETTINGS_DEFAULTS[k]
+    if str(SETTINGS.get('mxfer_mode') or '') not in ('follow', 'interval'):
+        SETTINGS['mxfer_mode'] = 'follow'
     if SETTINGS['finish_scope'] not in ('ok', 'all'):
         SETTINGS['finish_scope'] = 'all'
     if not isinstance(SETTINGS['trigger_public_base'], str):
@@ -2764,7 +2769,7 @@ _VIDEO_EXT = ('.mkv', '.mp4', '.avi', '.ts', '.m2ts', '.rmvb', '.wmv', '.mov', '
               '.iso', '.mpg', '.mpeg', '.webm', '.m4v')
 
 _mxfer_state = {'last': 0.0, 'next': 0.0, 'last_status': '', 'last_counts': {},
-                'running': False, 'last_error': '', 'last_music': {}}
+                'running': False, 'last_error': '', 'last_music': {}, 'awaiting': None}
 _mxfer_lock = threading.Lock()
 
 
@@ -2774,6 +2779,8 @@ def _mxfer_cfg() -> dict:
         'src': (SETTINGS.get('mxfer_src_dir') or '').strip().rstrip('/'),
         'dst': (SETTINGS.get('mxfer_dst_dir') or '').strip().rstrip('/'),
         'batch': max(1, int(SETTINGS.get('mxfer_batch_limit') or 10)),
+        'mode': 'interval' if str(SETTINGS.get('mxfer_mode') or '') == 'interval' else 'follow',
+        'delay': max(0, min(600, int(SETTINGS.get('mxfer_trigger_delay') or 0))),
         'iv': max(0, int(SETTINGS.get('mxfer_interval_min') or 0)),
         'settle': max(0, int(SETTINGS.get('mxfer_settle_seconds') or 0)),
         'audio_only': bool(SETTINGS.get('mxfer_audio_only')),
@@ -2822,6 +2829,61 @@ def _mxfer_trigger_music() -> dict:
                 'runs': [int(x) for x in runs if x][:20]}
     body = json.dumps(b, ensure_ascii=False)[:160] if isinstance(b, (dict, list)) else str(b or '')[:160]
     return {'ok': False, 'msg': 'HTTP %s %s' % (s, body)}
+
+
+def _mxfer_music_busy() -> bool:
+    """ETKN 里还有没有「音乐整理」任务在排队/执行（task_key=organize-music）。"""
+    for state in ('running', 'queued'):
+        off = 0
+        while off < 300:
+            code, body = api_get(f'/api/workflows?status={state}&limit={PAGE}&offset={off}')
+            if code != 200 or not isinstance(body, dict):
+                return False
+            items = body.get('items') or []
+            if not items:
+                break
+            for it in items:
+                params = it.get('parameters') or {}
+                if params.get('task_key') == 'organize-music' or params.get('module_key') == 'organize-music':
+                    return True
+            if len(items) < PAGE:
+                break
+            off += PAGE
+    return False
+
+
+def _mxfer_watch_music(run_ids: list) -> None:
+    """等本批「音乐整理」全部结束 → 推送完成卡片 → 按设定秒数再搬下一批。
+    这就是「整理结束后立刻转移」的事件驱动实现：不靠固定间隔猜时间。"""
+    deadline = time.time() + 6 * 3600
+    ok = failed = 0
+    states = {}
+    while time.time() < deadline:
+        time.sleep(10)
+        active = False
+        ok = failed = 0
+        for rid in run_ids:
+            code, body = api_get(f'/api/workflows/{rid}')
+            st = (body or {}).get('status') if code == 200 and isinstance(body, dict) else ''
+            states[rid] = st
+            if st in ('queued', 'running', ''):
+                active = True
+            elif st == 'succeeded':
+                ok += 1
+            elif st in ('failed', 'cancelled'):
+                failed += 1
+        if not active:
+            break
+    c = _mxfer_cfg()
+    lines = ['本批 %d 个整理任务：成功 %d，失败 %d' % (len(run_ids), ok, failed)]
+    if failed:
+        lines.append('失败的专辑仍留在待整理目录，可到 ETKN 任务中心点「重试失败步骤」')
+    if SETTINGS.get('mxfer_enabled'):
+        lines.append('%d 秒后自动转移下一批（源目录还有内容就继续）' % c['delay'])
+    _mxfer_push('mxfer', '音乐整理完成', lines, 'green' if not failed else 'yellow')
+    _mxfer_state['awaiting'] = None
+    if SETTINGS.get('mxfer_enabled'):
+        _mxfer_state['next'] = time.time() + max(0, c['delay'])
 
 
 def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
@@ -2919,6 +2981,15 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
                              % (music.get('queued', 0), music.get('existing', 0)))
                 if not music.get('queued'):
                     lines.append('提示：队列里已有同批任务，等它跑完即可；没动静就点面板「音乐整理」')
+                run_ids = list(music.get('runs') or [])
+                if c['mode'] == 'follow':
+                    _mxfer_state['awaiting'] = {'runs': run_ids, 'since': time.time()}
+                    if run_ids:
+                        lines.append('整理跑完会推送结果，然后 %d 秒后自动搬下一批' % c['delay'])
+                        threading.Thread(target=_mxfer_watch_music, args=(run_ids,), daemon=True).start()
+                    else:
+                        _mxfer_state['awaiting'] = None
+                        lines.append('本次没有新任务（都已在队列里），%d 分钟后再试' % c['iv'])
             else:
                 lines.append('⚠️ 「音乐整理」触发失败：%s' % music.get('msg', ''))
                 lines.append('音频已安全躺在待整理目录，请在 ETKN 里手动点一次「音乐整理」')
@@ -2937,32 +3008,47 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
 
 
 def _mxfer_loop() -> None:
-    """按「转移间隔」执行；开关关 / 间隔 0 / 未配路径 → 空转不动作。"""
+    """音乐转移调度。
+    follow 模式（推荐）：搬一批 → 触发音乐整理 → 等整理全部跑完并推送结果 → 隔 N 秒再搬下一批；
+    interval 模式：固定间隔搬一批（不看整理是否结束）。
+    两种模式下 mxfer_interval_min 都作兜底：整理没触发/失败/卡住时，最多等这么久再试。"""
     while True:
         time.sleep(15)
         try:
             c = _mxfer_cfg()
-            if (not SETTINGS.get('mxfer_enabled') or not c['iv']
-                    or not c['src'] or not c['dst']):
+            if (not SETTINGS.get('mxfer_enabled') or not c['src'] or not c['dst']):
                 if _mxfer_state['next']:
                     _mxfer_state['next'] = 0.0
+                _mxfer_state['awaiting'] = None
                 continue
             now = time.time()
-            if not _mxfer_state['next']:
-                _mxfer_state['next'] = now + c['iv'] * 60
-                print('[mxfer] 音乐定时转移已启动：每 %d 分钟一批，%s → %s，每批 %d 项'
-                      % (c['iv'], c['src'], c['dst'], c['batch']), flush=True)
+            if _mxfer_state.get('awaiting') or _mxfer_state['running']:
                 continue
-            if _mxfer_state['next'] > now + c['iv'] * 60:   # 间隔改小 → 立刻按新节奏
-                _mxfer_state['next'] = now + c['iv'] * 60
-            if now < _mxfer_state['next'] or _mxfer_state['running']:
+            if not _mxfer_state['next']:
+                # 开关刚打开：follow 模式 20 秒后先搬一批；interval 模式按间隔等
+                _mxfer_state['next'] = now + (20 if c['mode'] == 'follow' else c['iv'] * 60)
+                print('[mxfer] 音乐定时转移已启动（%s）：%s → %s，每批 %d 项，%s'
+                      % ('跟随整理' if c['mode'] == 'follow' else '固定间隔',
+                         c['src'], c['dst'], c['batch'],
+                         ('整理结束后 %d 秒再搬' % c['delay']) if c['mode'] == 'follow'
+                         else ('每 %d 分钟一批' % c['iv'])), flush=True)
+                continue
+            cap = max(60, c['iv'] * 60) if c['mode'] != 'follow' else 3600
+            if _mxfer_state['next'] > now + cap:      # 参数改小 → 立刻按新节奏
+                _mxfer_state['next'] = now + cap
+            if now < _mxfer_state['next']:
                 continue
             st = _mxfer_run(force=True)
             _mxfer_state['last_status'] = st
-            _mxfer_state['next'] = time.time() + c['iv'] * 60
+            if _mxfer_state.get('awaiting'):
+                _mxfer_state['next'] = 0.0           # 由整理完成回调决定
+            elif c['mode'] == 'follow':
+                _mxfer_state['next'] = time.time() + 60   # 没接上整理（触发失败/关了自动）→ 60 秒后重试
+            else:
+                _mxfer_state['next'] = time.time() + cap
             print('[mxfer] 执行完毕：%s，下一轮 %s'
-                  % (st, datetime.fromtimestamp(_mxfer_state['next'], TZ).strftime('%H:%M:%S')),
-                  flush=True)
+                  % (st, datetime.fromtimestamp(_mxfer_state['next'], TZ).strftime('%H:%M:%S')
+                     if _mxfer_state['next'] else '等音乐整理结束'), flush=True)
         except Exception as e:                 # 线程绝不允许因单次异常退出
             print('[mxfer] 异常：%s: %s' % (type(e).__name__, e), flush=True)
 
@@ -6289,6 +6375,9 @@ class Handler(BaseHTTPRequestHandler):
                             'last_error': _mxfer_state.get('last_error') or '',
                             'last_counts': dict(_mxfer_state.get('last_counts') or {}),
                             'last_music': dict(_mxfer_state.get('last_music') or {}),
+                            'mode': str(SETTINGS.get('mxfer_mode') or 'follow'),
+                            'delay': int(SETTINGS.get('mxfer_trigger_delay') or 0),
+                            'awaiting': (dict(_mxfer_state.get('awaiting') or {}) or None),
                             'running': bool(_mxfer_state.get('running'))}
         d['qb_pass_set'] = bool(SETTINGS.get('qb_pass'))
         d.pop('qb_pass', None)          # v3.19.0：qB 密码永不回传，留空=不修改
@@ -6334,7 +6423,7 @@ class Handler(BaseHTTPRequestHandler):
                       ('xfer_batch_limit', 1), ('xfer_interval_min', 0),
                       ('xfer_settle_seconds', 0),
                       ('mxfer_batch_limit', 1), ('mxfer_interval_min', 0),
-                      ('mxfer_settle_seconds', 0),
+                      ('mxfer_settle_seconds', 0), ('mxfer_trigger_delay', 0),
                       ('qb_slots', 1), ('qb_interval_min', 1),
                       ('loop_prepare_max', 2), ('loop_repeat_min', 10)):   # v3.18.9 空转阈值
             if k in b:
@@ -6354,6 +6443,8 @@ class Handler(BaseHTTPRequestHandler):
         for k in ('feed_src_dir', 'feed_dst_dir'):
             if k in b and isinstance(b[k], str) and b[k].strip():
                 SETTINGS[k] = b[k].strip()
+        if 'mxfer_mode' in b and b['mxfer_mode'] in ('follow', 'interval'):
+            SETTINGS['mxfer_mode'] = b['mxfer_mode']
         for k in ('xfer_src_dir', 'xfer_dst_dir',
                   'mxfer_src_dir', 'mxfer_dst_dir'):   # v3.18.27/v3.22.0：独立路径，允许清空
             if k in b and isinstance(b[k], str):
