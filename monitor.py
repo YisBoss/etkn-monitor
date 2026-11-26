@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.23.12'
+VERSION = 'v3.23.13'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -2975,13 +2975,53 @@ def _p115_pause(minutes: float, reason: str) -> None:
         print('[gate] 115 熔断 %.0f 分钟：%s' % (minutes, reason), flush=True)
 
 
-def _staging_music_dirs() -> list:
-    """待整理目录里看起来是「音乐夹」的顶项（不含 .mkv/.mp4 这类散文件）。"""
+_AUDIO_EXT = {'flac', 'ape', 'mp3', 'm4a', 'aac', 'wav', 'wv', 'tta', 'dsf', 'dff',
+              'ogg', 'opus', 'mka'}
+_music_dir_cache = {}
+
+
+def _has_audio_under(dav_dir: str, depth: int = 2) -> bool:
+    """这棵子树里有没有音频文件（最多下探 depth 层）。"""
     try:
-        dirs = _cd2_list_dirs((_mxfer_cfg().get('dst') or '').rstrip('/')) or []
+        ds, fs = _cd2_list_raw(dav_dir)
+    except Exception:
+        return False
+    if ds is None:
+        return False
+    if any(_ext_of(f) in _AUDIO_EXT for f in (fs or [])):
+        return True
+    if depth > 1:
+        for d in (ds or [])[:20]:
+            if _has_audio_under(dav_dir.rstrip('/') + '/' + d, depth - 1):
+                return True
+    return False
+
+
+def _staging_music_dirs() -> list:
+    """待整理目录里「真的是音乐」的顶项。
+
+    v3.23.13：不能只看扩展名/名字——视频剧集夹（师兄啊师兄 (2023) {tmdb-218642}）
+    也会被当音乐夹，反而把视频整理全拦住（日志 [guard] …还有 4 个音乐夹）。
+    改为按内容判断：子树里有 flac/mp3 等音频才算音乐；结果缓存 5 分钟。
+    """
+    dst = (_mxfer_cfg().get('dst') or '').rstrip('/')
+    try:
+        dirs = _cd2_list_dirs(dst) or []
     except Exception:
         return []
-    return [d for d in dirs if not d.lower().endswith(('.mkv', '.mp4', '.ts', '.avi', '.rmvb'))]
+    now = time.time()
+    out = []
+    for d in dirs:
+        hit = _music_dir_cache.get(d)
+        if hit and now - hit[1] < 300:
+            if hit[0]:
+                out.append(d)
+            continue
+        ok = _has_audio_under(dst + '/' + d, 2)
+        _music_dir_cache[d] = (ok, now)
+        if ok:
+            out.append(d)
+    return out
 
 
 def _organize_p115_blocked() -> tuple:
@@ -4779,8 +4819,12 @@ def run_speed_round(alert: bool = True):
                 slow = r['total_ms'] is not None and r['total_ms'] > thr
                 if r.get('verdict_ok') and slow:
                     desc = '%s，但总耗时 %dms 超过阈值 %dms' % (desc, r['total_ms'], thr)
+                if 'telegram' in host:
+                    _hint = '该目标只反映 NAS 到 Telegram Bot API 的 HTTP 链路；手机客户端走 MTProto，不受影响（探测已改软判定：TLS 通不报红）'
+                else:
+                    _hint = '定时测速检出该域名异常，可能影响刮削/图片链路'
                 _alert_push('speed', '链路测速异常' if not r.get('verdict_ok') else '链路测速偏慢', [
-                    f'{host}　{desc}', '定时测速检出该域名异常，可能影响刮削/图片链路'],
+                    f'{host}　{desc}', _hint],
                     buttons=_card_buttons())
             elif not bad:
                 _alm['speed_fired'][host] = False
