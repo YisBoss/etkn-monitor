@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.9'
+VERSION = 'v3.23.0'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -228,6 +228,7 @@ SETTINGS_DEFAULTS = {
     'mxfer_dst_dir': '',           # 音乐目标目录（必须是 ETKN 的 115 待整理目录）
     'mxfer_batch_limit': 10,       # 每批转移数量（文件夹+散文件合计）
     'mxfer_mode': 'follow',        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
+    'mxfer_fixed_enabled': False,  # v3.23.0：固定时间转移独立开关（开=按 mxfer_interval_min 硬搬）
     'mxfer_trigger_delay': 10,     # 音乐整理结束后多少秒再搬下一批
     'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
     'mxfer_settle_seconds': 60,    # 静置保护：最近 N 秒仍在变动的条目本轮跳过
@@ -2792,7 +2793,7 @@ def _mxfer_cfg() -> dict:
         'src': (SETTINGS.get('mxfer_src_dir') or '').strip().rstrip('/'),
         'dst': (SETTINGS.get('mxfer_dst_dir') or '').strip().rstrip('/'),
         'batch': max(1, int(SETTINGS.get('mxfer_batch_limit') or 10)),
-        'mode': 'interval' if str(SETTINGS.get('mxfer_mode') or '') == 'interval' else 'follow',
+        'mode': 'interval' if SETTINGS.get('mxfer_fixed_enabled') else 'follow',
         'delay': max(0, min(600, int(SETTINGS.get('mxfer_trigger_delay') or 0))),
         'iv': max(0, int(SETTINGS.get('mxfer_interval_min') or 0)),
         'settle': max(0, int(SETTINGS.get('mxfer_settle_seconds') or 0)),
@@ -6867,6 +6868,7 @@ class Handler(BaseHTTPRequestHandler):
                   'alert_stall_enabled', 'stall_grace_enabled', 'alert_finish_enabled',
                   'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'qb_enabled',
                   'mxfer_enabled', 'mxfer_audio_only', 'mxfer_auto_organize',
+                  'mxfer_fixed_enabled',
                   'auto_restart_enabled', 'hosts_enabled',
                   'wecom_enabled',
                   'alert_loop_enabled', 'auto_cancel_enabled'):   # v3.18.9 空转告警/自动取消
@@ -6904,6 +6906,9 @@ class Handler(BaseHTTPRequestHandler):
                 SETTINGS[k] = b[k].strip()
         if 'mxfer_mode' in b and b['mxfer_mode'] in ('follow', 'interval'):
             SETTINGS['mxfer_mode'] = b['mxfer_mode']
+        # v3.23.0：固定时间转移开关是唯一真源，mxfer_mode 只作同步回显（老配置/老代码兼容）
+        if 'mxfer_fixed_enabled' in b:
+            SETTINGS['mxfer_mode'] = 'interval' if SETTINGS.get('mxfer_fixed_enabled') else 'follow'
         for k in ('xfer_src_dir', 'xfer_dst_dir',
                   'mxfer_src_dir', 'mxfer_dst_dir'):   # v3.18.27/v3.22.0：独立路径，允许清空
             if k in b and isinstance(b[k], str):

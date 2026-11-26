@@ -667,9 +667,9 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>音乐原文件夹（115）<span class="why">CD2 WebDAV 路径，专门放待整理的音乐专辑（别和视频源目录共用）</span></label><input type="text" id="cfgMXSrc" style="max-width:340px" placeholder="/115/待整理音乐"></div>
         <div class="setrow"><label>音乐目标文件夹（115）<span class="why">必须是 ETKN 的「待整理目录」——音乐整理只认这里</span></label><input type="text" id="cfgMXDst" style="max-width:340px" placeholder="/115/媒体库-ETKN/待整理目录"></div>
         <div class="setrow"><label>每次转移数量<span class="why">文件夹 + 文件合计（例：3 个专辑夹 + 1 个 cue = 4）</span></label><div class="setbox"><input type="number" id="cfgMXBatch" min="1" style="max-width:120px"><span class="sub">项 / 批</span></div></div>
-        <div class="setrow"><label>转移方式<span class="why">跟随整理＝音乐整理跑完再搬下一批（推荐，不会空等也不会撞车）；固定间隔＝按分钟数硬搬</span></label><div class="setbox"><select id="cfgMXMode" style="max-width:200px"><option value="follow">跟随音乐整理结束</option><option value="interval">固定时间间隔</option></select></div></div>
+        <div class="setrow"><label>固定时间转移<span class="why">开＝每隔 N 分钟硬搬一批（不看整理是否跑完）；关＝按批跟整理走（搬一批→等整理全部结束→再搬下一批，推荐）</span></label><label class="switch"><input type="checkbox" id="cfgMXFixed"><span class="slider"></span></label></div>
         <div class="setrow"><label>整理结束后等几秒再搬<span class="why">仅在「跟随音乐整理结束」时生效：整理一结束就推送结果，然后按这个秒数搬下一批</span></label><div class="setbox"><input type="number" id="cfgMXDelay" min="0" max="600" style="max-width:120px"><span class="sub">秒</span></div></div>
-        <div class="setrow"><label>固定间隔 / 兜底间隔<span class="why">固定模式=每 N 分钟一批；跟随模式=整理触发失败或卡住时，最多等 N 分钟再试（0=只用事件驱动）</span></label><div class="setbox"><input type="number" id="cfgMXIv" min="0" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnMusicXferRun" onclick="musicXferRunNow()">立即转移一次</button></div></div>
+        <div class="setrow"><label>间隔分钟<span class="why">固定时间转移开着时＝每 N 分钟搬一批；关着时＝兜底间隔（整理触发失败/卡住最多等 N 分钟再试，0=只用事件驱动）</span></label><div class="setbox"><input type="number" id="cfgMXIv" min="0" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnMusicXferRun" onclick="musicXferRunNow()">立即转移一次</button></div></div>
         <div class="setrow"><label>只搬含音频的文件夹<span class="why">开=扫到音频/歌词/整轨才搬，防止视频剧集误入音乐源；关=源目录内全部搬</span></label><label class="switch"><input type="checkbox" id="cfgMXAudio"><span class="slider"></span></label></div>
         <div class="setrow"><label>搬完自动触发音乐整理<span class="why">强烈建议开：不触发的话音频躺在待整理目录，视频整理一跑会被当「非视频」移入未识别并删根</span></label><label class="switch"><input type="checkbox" id="cfgMXAuto"><span class="slider"></span></label></div>
         <div class="setrow"><label>静置保护<span class="why">最近 N 秒内还在变动的条目本轮不搬，防搬半截（0=关）</span></label><input type="number" id="cfgMXSettle" min="0" style="max-width:120px"></div>
@@ -1389,7 +1389,7 @@ async function cfgLoad(){
     document.getElementById('cfgMXSrc').value=d.mxfer_src_dir||'';
     document.getElementById('cfgMXDst').value=d.mxfer_dst_dir||'';
     document.getElementById('cfgMXBatch').value=d.mxfer_batch_limit??10;
-    document.getElementById('cfgMXMode').value=d.mxfer_mode||'follow';
+    document.getElementById('cfgMXFixed').checked=d.mxfer_fixed_enabled??(d.mxfer_mode==='interval');
     document.getElementById('cfgMXDelay').value=d.mxfer_trigger_delay??10;
     document.getElementById('cfgMXIv').value=d.mxfer_interval_min??10;
     document.getElementById('cfgMXSettle').value=d.mxfer_settle_seconds??60;
@@ -1499,7 +1499,8 @@ async function cfgSave(){
         mxfer_src_dir:document.getElementById('cfgMXSrc').value.trim(),
         mxfer_dst_dir:document.getElementById('cfgMXDst').value.trim(),
         mxfer_batch_limit:Math.max(1,+document.getElementById('cfgMXBatch').value||10),
-        mxfer_mode:document.getElementById('cfgMXMode').value||'follow',
+        mxfer_fixed_enabled:document.getElementById('cfgMXFixed').checked,
+        mxfer_mode:document.getElementById('cfgMXFixed').checked?'interval':'follow',
         mxfer_trigger_delay:Math.max(0,Math.min(600,+document.getElementById('cfgMXDelay').value||0)),
         mxfer_interval_min:Math.max(0,+document.getElementById('cfgMXIv').value||0),
         mxfer_settle_seconds:Math.max(0,+document.getElementById('cfgMXSettle').value||0),
