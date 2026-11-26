@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.23.0'
+VERSION = 'v3.23.2'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -227,7 +227,9 @@ SETTINGS_DEFAULTS = {
     'mxfer_src_dir': '',           # 音乐源目录（CD2 WebDAV 路径，如 /115/待整理音乐）
     'mxfer_dst_dir': '',           # 音乐目标目录（必须是 ETKN 的 115 待整理目录）
     'mxfer_batch_limit': 10,       # 每批转移数量（文件夹+散文件合计）
-    'mxfer_mode': 'follow',        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
+    'mxfer_mode': 'follow',
+    'junk_sweep_enabled': True,     # v3.23.2 待整理目录封面图残留自动清理
+    'junk_sweep_min': 30,        # follow=等音乐整理跑完再搬下一批（推荐）；interval=固定间隔
     'mxfer_fixed_enabled': False,  # v3.23.0：固定时间转移独立开关（开=按 mxfer_interval_min 硬搬）
     'mxfer_trigger_delay': 10,     # 音乐整理结束后多少秒再搬下一批
     'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
@@ -2074,6 +2076,22 @@ def _cd2_exists(dst_dir: str, name: str) -> bool:
     return s in (207, 200)
 
 
+def _cd2_is_empty(dav_dir: str) -> bool:
+    """目录是否为空：PROPFIND Depth=1 只回自己一条 href 即空。
+    探测失败一律按「非空」处理——宁可不动，也绝不误删有内容的目录。"""
+    s, b = _cd2_dav('PROPFIND', dav_dir, depth='1')
+    if s not in (207, 200):
+        return False
+    txt = (b or b'').decode('utf-8', 'replace')
+    return len(re.findall(r'<[a-z0-9]*:?href', txt, re.I)) <= 1
+
+
+def _cd2_del_dir(dav_dir: str) -> bool:
+    """删目录（只在确认为空后调用）。"""
+    s, _b = _cd2_dav('DELETE', dav_dir)
+    return s in (200, 204, 404)
+
+
 # ================= v2.7 自动喂料（清空提醒后自动分批转移） =================
 _feed_lock = threading.Lock()          # 忙锁：防并发喂料
 _feed_state = {'last_run': 0.0, 'moving': False}
@@ -2252,7 +2270,7 @@ def _feed_plan(dirs: list, limit: int) -> list:
     return list(dirs[:max(1, limit)])
 
 
-def _feed_move_batch(src: str, dst: str, picks: list) -> tuple:
+def _feed_move_batch(src: str, dst: str, picks: list, allow_rename: bool = False) -> tuple:
     """整夹剪切 src→dst（v2.8：经 CD2 WebDAV MOVE，同挂载=115 秒级移动）。
     v2.8.16：MOVE 返回 404=源文件在 115 端已不存在（CD2 列表缓存残影/已消失）——
     跳过该项继续转剩余（9/20 Grow Up Show 批实证：整批 404 全是幽灵文件）；
@@ -2262,6 +2280,27 @@ def _feed_move_batch(src: str, dst: str, picks: list) -> tuple:
         # v3.18.14：_cd2_dav MOVE 已带 Overwrite:F，目标存在→412→_cd2_move 返回错误
         # 省去 _cd2_exists 预探测，CD2 请求数减半（50s→~25s per batch=25项）
         ok, e2 = _cd2_move(src, dst, name)
+        if not ok and '已存在同名文件夹' in (e2 or ''):
+            # v3.23.1：目标同名夹常是上一批整理完留下的「空壳」（2026-11-26 Beyond 实证：
+            # 待整理目录/Beyond 里 0 个文件，源端同名夹整批搬不动，0/3 报失败）。
+            # 空壳→删掉再搬；非空→音乐链允许换唯一名搬进去（待整理目录里的夹名不影响
+            # 归位，音乐整理按标签重建 分类/歌手/专辑），视频链保持原样不动以免打乱识别。
+            tgt = dst.rstrip('/') + '/' + name
+            if _cd2_is_empty(tgt):
+                if _cd2_del_dir(tgt):
+                    print('[move] 删掉目标空壳：%s' % tgt, flush=True)
+                ok, e2 = _cd2_move(src, dst, name)
+            if not ok and allow_rename:
+                for _i in range(2, 6):
+                    alt = '%s (%d)' % (name, _i)
+                    ok2, e2b = _cd2_move(src, dst, alt)
+                    if ok2:
+                        print('[move] 目标已有同名夹，改名搬运：%s → %s' % (name, alt), flush=True)
+                        ok, e2, name = True, '', alt
+                        break
+                    if '已存在同名文件夹' not in (e2b or ''):
+                        ok, e2 = ok2, e2b
+                        break
         if not ok:
             if 'HTTP 404' in (e2 or ''):
                 skipped.append(name)   # 源已无：跳过（不是喂料故障）
@@ -3088,7 +3127,7 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
         pd = dirs[:c['batch']]
         pf = loose[:max(0, c['batch'] - len(pd))]
         total = len(pd) + len(pf)
-        md, err, sd = _feed_move_batch(c['src'], c['dst'], pd)
+        md, err, sd = _feed_move_batch(c['src'], c['dst'], pd, allow_rename=True)
         if err:
             _mxfer_state['last_error'] = err
             _mxfer_push('mxfer_err', '音乐转移失败', [
@@ -3245,6 +3284,166 @@ def _music_fail_note(key: str, err) -> None:
     _music_fail_save()
 
 
+def _staging_sweep_empty(max_dirs: int = 150) -> dict:
+    """清掉待整理目录里的空壳夹（上一批整理完留下的空目录）。
+
+    为什么必须清：空壳会让下一批同名夹搬不进来（MOVE 412，整批 0 成功），
+    视频整理扫到空壳还可能当「非视频」挪进未识别目录。只删确认为空的，
+    PROPFIND 探测失败一律不动。仅在音乐队列已清零且没有视频整理在跑时调用。
+    """
+    res = {'removed': [], 'kept': 0, 'err': ''}
+    dst = (_mxfer_cfg().get('dst') or '').rstrip('/')
+    if not dst:
+        return res
+    try:
+        r = _cd2_list_dirs(dst)
+    except Exception as e:
+        res['err'] = '%s: %s' % (type(e).__name__, e)
+        return res
+    if not r:
+        return res
+    for name in r[:max_dirs]:
+        p = dst + '/' + name
+        try:
+            if not _cd2_is_empty(p):
+                res['kept'] += 1
+                continue
+            if _cd2_del_dir(p):
+                res['removed'].append(name)
+        except Exception:
+            res['kept'] += 1
+    if res['removed']:
+        print('[sweep] 清掉 %d 个空壳夹：%s' % (len(res['removed']), '、'.join(res['removed'][:6])), flush=True)
+    return res
+
+
+_JUNK_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'nfo', 'txt', 'db',
+             'ini', 'url', 'sfv', 'md5', 'log', 'xml', 'ds_store'}
+_MEDIA_EXT = {'flac', 'ape', 'mp3', 'm4a', 'aac', 'wav', 'wv', 'tta', 'dsf', 'dff',
+              'ogg', 'opus', 'cue', 'lrc', 'mka', 'ac3', 'dts', 'mkv', 'mp4', 'ts',
+              'm2ts', 'avi', 'rmvb', 'mov', 'wmv', 'flv', 'webm', 'strm', 'iso',
+              'srt', 'ass', 'ssa', 'sup', 'm4v', 'mpg', 'mpeg'}
+
+
+def _ext_of(name: str) -> str:
+    n = (name or '').rstrip('/')
+    return n.rsplit('.', 1)[1].lower() if '.' in n else ''
+
+
+def _cd2_list_raw(dav_dir: str) -> tuple:
+    """depth=1 列目录，返回 (子夹名, 文件名)，名字已 URL 解码。
+
+    CD2 的 WebDAV 不支持 Depth: infinity（403），只能逐层列；这里只做一层。
+    """
+    from urllib.parse import unquote
+    s, b = _cd2_dav('PROPFIND', dav_dir, depth='1')
+    if s not in (207, 200):
+        return None, None
+    txt = (b or b'').decode('utf-8', 'replace')
+    me = unquote(dav_dir.rstrip('/'))
+    dirs, files = [], []
+    for h in re.findall(r'<[a-z0-9]*:?href[^>]*>([^<]+)</', txt, re.I):
+        u = unquote(h)
+        # CD2 的 href 带 /dav 前缀（/dav/115/...），和配置里的 /115/... 对不上，
+        # 用后缀匹配跳过「自己」，否则会把自己当子夹递归进去（404→误判 unknown）。
+        if u.rstrip('/') == me or u.rstrip('/').endswith(me):
+            continue
+        nm = u.rstrip('/').rsplit('/', 1)[-1]
+        if not nm:
+            continue
+        (dirs if h.endswith('/') else files).append(nm)
+    return dirs, files
+
+
+def _purge_junk_tree(dav_dir: str, level: int = 0, max_level: int = 3,
+                     stats: dict = None, dry_run: bool = False) -> str:
+    """判一棵子树是不是「只剩封面图/说明文件」的垃圾，是就整棵删掉。
+
+    背景（2026-11-26 用户实证）：ETKN 音乐整理把音频搬走后，待整理目录里留下
+    folder.jpg / cover.jpg 和空专辑夹，越积越多，且空壳会让下一批同名夹搬不进来。
+    CD2 WebDAV 只能逐层列目录，所以按层递归、命中媒体文件即判「有用」。
+    返回 'media'（有音视频等真文件，保留）/ 'junk'（已删）/ 'unknown'（探测失败，不动）。
+    """
+    dirs, files = _cd2_list_raw(dav_dir)
+    if dirs is None:
+        return 'unknown'
+    time.sleep(0.5)                      # 115 请求节奏：0.5 秒
+    if any(_ext_of(f) in _MEDIA_EXT for f in files):
+        return 'media'
+    if level < max_level and dirs:
+        for d in dirs:
+            v = _purge_junk_tree(dav_dir.rstrip('/') + '/' + d, level + 1,
+                                 max_level, stats, dry_run)
+            if v == 'media':
+                return 'media'           # 子夹里有真文件：整棵保留，绝不误删
+            if v == 'unknown':
+                return 'unknown'
+    if dry_run:
+        if stats is not None:
+            stats.setdefault('junk_dirs', []).append(dav_dir)
+        return 'junk'
+    if _cd2_del_dir(dav_dir):
+        if stats is not None:
+            stats.setdefault('junk_dirs', []).append(dav_dir)
+        return 'junk'
+    return 'unknown'
+
+
+def _staging_purge_junk(dry_run: bool = False) -> dict:
+    """清待整理目录里的残留：整棵只剩封面图的夹 + 顶层的散图。
+
+    只在音乐队列清零、没有视频整理在跑时调用（见 _music_finish_tick / _junk_loop）。
+    """
+    from urllib.parse import quote
+    res = {'dirs_scanned': 0, 'junk_dirs': 0, 'junk_files': 0, 'kept': 0,
+           'names': [], 'err': ''}
+    dst = (_mxfer_cfg().get('dst') or '').rstrip('/')
+    if not dst:
+        return res
+    dirs, files = _cd2_list_raw(dst)
+    if dirs is None:
+        res['err'] = '目标目录不可读'
+        return res
+    for f in files:
+        if _ext_of(f) in _JUNK_EXT:
+            if not dry_run and _cd2_dav('DELETE', dst + '/' + quote(f))[0] in (200, 204, 404):
+                res['junk_files'] += 1
+                time.sleep(0.5)
+    for d in dirs:
+        res['dirs_scanned'] += 1
+        st = {}
+        v = _purge_junk_tree(dst + '/' + d, 0, 3, st, dry_run)
+        if v == 'junk':
+            res['junk_dirs'] += 1
+            res['names'].append(d)
+        elif v == 'media':
+            res['kept'] += 1
+    if res['junk_dirs'] or res['junk_files']:
+        print('[junk] 清理待整理目录：删 %d 个纯图夹 + %d 个散图（保留 %d 个有料的夹）%s'
+              % (res['junk_dirs'], res['junk_files'], res['kept'],
+                 ('：' + '、'.join(res['names'][:6])) if res['names'] else ''), flush=True)
+    return res
+
+
+def _junk_loop() -> None:
+    """每 N 分钟清一次待整理目录的封面图残留（v3.23.2，默认 30 分钟）。"""
+    time.sleep(90)
+    while True:
+        try:
+            every = max(5, int(SETTINGS.get('junk_sweep_min') or 30)) * 60
+            if SETTINGS.get('junk_sweep_enabled') and not _video_organize_running():
+                try:
+                    r0, q0 = _music_queue_depth()
+                except Exception:
+                    r0, q0 = 0, 0
+                if (r0 + q0) == 0:
+                    _staging_purge_junk()
+            time.sleep(every)
+        except Exception as e:  # noqa: BLE001
+            print('[junk] 巡检异常：%s: %s' % (type(e).__name__, e), flush=True)
+            time.sleep(300)
+
+
 def _music_finish_tick(dry_run: bool = False) -> str:
     """跑一轮「音乐整理完成」判定（_music_finish_loop 每 45 秒调一次）。
 
@@ -3325,6 +3524,14 @@ def _music_finish_tick(dry_run: bool = False) -> str:
     if not dry_run:
         _mxfer_push('music_done', '音乐整理完成', lines, 'green' if not failed else 'yellow')
     print('[music_done] 队列清零：%d 张，成功 %d，失败 %d' % (len(ids), ok, failed), flush=True)
+
+    # v3.23.1：队列清零后清一遍待整理目录的空壳夹（否则下一批同名夹搬不进来）
+    if not dry_run and not _video_organize_running():
+        try:
+            _staging_sweep_empty()
+            _staging_purge_junk()
+        except Exception as e:
+            print('[sweep] 失败：%s: %s' % (type(e).__name__, e), flush=True)
 
     # v3.22.7 失败自动补一轮：失败专辑仍在待整理目录里，重扫一次多半能过
     # （19:02 那批 7 张全是「115 目录详情未包含目标目录」，重扫后正常入库）。
@@ -6869,6 +7076,7 @@ class Handler(BaseHTTPRequestHandler):
                   'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'qb_enabled',
                   'mxfer_enabled', 'mxfer_audio_only', 'mxfer_auto_organize',
                   'mxfer_fixed_enabled',
+                  'junk_sweep_enabled',
                   'auto_restart_enabled', 'hosts_enabled',
                   'wecom_enabled',
                   'alert_loop_enabled', 'auto_cancel_enabled'):   # v3.18.9 空转告警/自动取消
@@ -6885,6 +7093,7 @@ class Handler(BaseHTTPRequestHandler):
                       ('mxfer_batch_limit', 1), ('mxfer_interval_min', 0),
                       ('mxfer_settle_seconds', 0), ('mxfer_trigger_delay', 0),
                       ('mxfer_organize_delay', 0), ('mxfer_queue_max', 1),
+                      ('junk_sweep_min', 5),
                       ('qb_slots', 1), ('qb_interval_min', 1),
                       ('loop_prepare_max', 2), ('loop_repeat_min', 10)):   # v3.18.9 空转阈值
             if k in b:
@@ -7637,7 +7846,8 @@ def main():
     threading.Thread(target=_feed_loop, daemon=True).start()   # v2.9.3 喂料兜底轮询（修死锁）
     threading.Thread(target=_xfer_loop, daemon=True).start()        # v3.18.27 定时转移（独立）
     threading.Thread(target=_mxfer_loop, daemon=True).start()       # v3.22.0 音乐定时转移（独立）
-    threading.Thread(target=_music_finish_loop, daemon=True).start()  # v3.22.5 音乐整理完成监听（全局队列归零即收尾）
+    threading.Thread(target=_music_finish_loop, daemon=True).start()
+    threading.Thread(target=_junk_loop, daemon=True).start()          # v3.23.2 待整理目录残留清理  # v3.22.5 音乐整理完成监听（全局队列归零即收尾）
     threading.Thread(target=_qb_loop, daemon=True).start()          # v3.19.0 qB 队列轮换（内置）
     try:                                                            # v3.20.0 链路监控（RN/103）
         import vps_monitor as _vpsmod
