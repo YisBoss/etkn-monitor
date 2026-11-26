@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.23.11'
+VERSION = 'v3.23.12'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -2890,6 +2890,9 @@ def _mxfer_is_music(dav_dir: str):
 def _mxfer_trigger_music() -> dict:
     """转移成功后立刻触发「音乐整理」——不触发就等于把音频丢在待整理目录里等人点，
     而这段目录视频流水线一跑就会把音频当非视频处理，必须自动接上。"""
+    # v3.23.11：音乐链关停时一律不触发（这是唯一收口，所有补跑/重试都走这里）
+    if not SETTINGS.get('mxfer_enabled'):
+        return {'ok': False, 'skipped': 'music_chain_disabled', 'queued': 0, 'existing': 0}
     # v3.23.3：ETKN 扫 115 时偶尔被 115 断连（RemoteDisconnected）→ 接口 500。
     # 这不是配置问题，重试就能过，所以这里自带 3 次重试（20s/40s 退避）。
     last = (0, {})
