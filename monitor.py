@@ -105,7 +105,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.22.7'
+VERSION = 'v3.22.8'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -2271,6 +2271,51 @@ def _feed_move_batch(src: str, dst: str, picks: list) -> tuple:
     return ok_names, err, skipped
 
 
+
+def _cd2_mkcol(dav_dir: str, name: str) -> bool:
+    """在 dav_dir 下建同名子目录（已存在也算成功）。返回是否可用。"""
+    s, _b = _cd2_dav('MKCOL', dav_dir.rstrip('/') + '/' + name)
+    return s in (200, 201, 204, 301, 405)
+
+
+def _mxfer_album_units(src: str, names: list) -> list:
+    """v3.22.8：把源目录顶层条目展开成「专辑」粒度单元 [(歌手或None, 专辑名)]。
+    源目录是「歌手/专辑」两层时，一个歌手夹会被拆成 N 张专辑——旧逻辑按顶层夹
+    计数（batch=5 实际一次推进 20 张，2026-11-26 用户实测）。"""
+    units = []
+    for name in names:
+        r = _cd2_list_entries_meta(src.rstrip('/') + '/' + name)
+        subs = None if r is None else r[0]
+        if subs:
+            for sub in subs:
+                units.append((name, sub))
+        else:
+            units.append((None, name))
+    return units
+
+
+def _mxfer_move_units(src: str, dst: str, units: list) -> tuple:
+    """按 (歌手, 专辑) 单元搬运；歌手夹在目标端不存在就先建。返回 (成功标签, 错误, 跳过)。"""
+    ok, skipped, err = [], [], ''
+    for artist, album in units:
+        if artist:
+            if not _cd2_mkcol(dst, artist):
+                err = '%s：目标歌手目录创建失败' % artist
+                break
+            good, e2 = _cd2_move(src.rstrip('/') + '/' + artist, dst, album)
+            label = '%s/%s' % (artist, album)
+        else:
+            good, e2 = _cd2_move(src, dst, album)
+            label = album
+        if not good:
+            if 'HTTP 404' in (e2 or ''):
+                skipped.append(label)
+                continue
+            err = e2 or label
+            break
+        ok.append(label)
+    return ok, err, skipped
+
 def _recent_organize_running(window_min: int = 3) -> bool:
     """v2.8.16b：最近 N 分钟内有没有新网盘整理（p115_organize）任务。
     v2.8.1④ 背景：#21843 明细口 chain_runs=[]（count=1 也空），只能从列表反查。
@@ -3083,10 +3128,11 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
                 _mxfer_push('mxfer_empty', '音乐转移：源目录没有可搬的音乐',
                             ['%s 当前没有可转移的音频夹或文件%s' % (c['src'], tip)], 'blue')
             return 'empty'
-        pd = dirs[:c['batch']]
-        pf = loose[:max(0, c['batch'] - len(pd))]
-        total = len(pd) + len(pf)
-        md, err, sd = _feed_move_batch(c['src'], c['dst'], pd)
+        units = _mxfer_album_units(c['src'], dirs)   # v3.22.8：按专辑计数
+        picked = units[:c['batch']]
+        pf = loose[:max(0, c['batch'] - len(picked))]
+        total = len(picked) + len(pf)
+        md, err, sd = _mxfer_move_units(c['src'], c['dst'], picked)
         if err:
             _mxfer_state['last_error'] = err
             _mxfer_push('mxfer_err', '音乐转移失败', [
@@ -3108,7 +3154,8 @@ def _mxfer_run(force: bool = False, quiet_empty: bool = True) -> str:
         left = _cd2_list_entries(c['src'])
         parts = []
         if md:
-            parts.append('%d 个文件夹' % len(md))
+            _arts = {x.split('/')[0] for x in md if '/' in x}
+            parts.append('%d 张专辑%s' % (len(md), ('（%d 位歌手）' % len(_arts)) if _arts else ''))
         if mf:
             parts.append('%d 个散文件' % len(mf))
         lines = ['已转移 ' + ' + '.join(parts), '路径：%s → %s' % (c['src'], c['dst'])]
