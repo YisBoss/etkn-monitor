@@ -2831,27 +2831,6 @@ def _mxfer_trigger_music() -> dict:
     return {'ok': False, 'msg': 'HTTP %s %s' % (s, body)}
 
 
-def _mxfer_music_busy() -> bool:
-    """ETKN 里还有没有「音乐整理」任务在排队/执行（task_key=organize-music）。"""
-    for state in ('running', 'queued'):
-        off = 0
-        while off < 300:
-            code, body = api_get(f'/api/workflows?status={state}&limit={PAGE}&offset={off}')
-            if code != 200 or not isinstance(body, dict):
-                return False
-            items = body.get('items') or []
-            if not items:
-                break
-            for it in items:
-                params = it.get('parameters') or {}
-                if params.get('task_key') == 'organize-music' or params.get('module_key') == 'organize-music':
-                    return True
-            if len(items) < PAGE:
-                break
-            off += PAGE
-    return False
-
-
 def _mxfer_watch_music(run_ids: list) -> None:
     """等本批「音乐整理」全部结束 → 推送完成卡片 → 按设定秒数再搬下一批。
     这就是「整理结束后立刻转移」的事件驱动实现：不靠固定间隔猜时间。"""
