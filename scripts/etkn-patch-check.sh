@@ -1,5 +1,5 @@
 #!/bin/sh
-# etkn-patch-check.sh — ETKN bind-mount 补丁自检（14 补丁 × 部署链 + 上游一致性）
+# etkn-patch-check.sh — ETKN bind-mount 补丁自检（19 补丁 × 部署链 + 上游一致性）
 #
 # 变更记录：
 #   2026-10-13  上游 v1.3.33 已修复 p115 / tmdb / scrape_repository / washing_recalculate /
@@ -130,6 +130,16 @@ check_one "$ETKN_DIR/catalog_patch.py" "$SITE/modules/media_server/catalog.py" "
 check_one "$ETKN_DIR/shared_register_patch.py" "$SITE/platform/tasks/handlers.py" "$(expect_of "$ETKN_DIR/shared_register_patch.py" ba5de21a5a26b14c59bd37db69319072)" shared_register
 # 已退役补丁（play_pool / nginx_proxy / media_dedup / tv_transcode）不再进自检，清单见 $ETKN_DIR/PATCHES-STATUS.md
 check_one "$ETKN_DIR/deep_delete_patch.py" "$SITE/modules/emby_events/deep_delete.py" "$(expect_of "$ETKN_DIR/deep_delete_patch.py" 34d07f1fa1bd9715b16537e14de28617)" deep_delete
+check_one "$ETKN_DIR/washing_slot_cid_patch.py" "$SITE/modules/organize/washing.py" "$(expect_of "$ETKN_DIR/washing_slot_cid_patch.py" 3100d12d85dec3d23cd4787ad415897a)" washing
+check_one "$ETKN_DIR/washing_recalc_slot_cid_patch.py" "$SITE/modules/organize/washing_recalculate.py" "$(expect_of "$ETKN_DIR/washing_recalc_slot_cid_patch.py" 38ecea8c44216bff4b8ec3c246122bf7)" washing_recalc
+# 2026-11-23 内存防线三条（02:01 postgres 被全局 OOM 杀 / 03:06 etkn anon 6.2G）
+check_one "$ETKN_DIR/workflows_patch.py" "$SITE/api/workflows.py" "$(expect_of "$ETKN_DIR/workflows_patch.py" 04e3d22cdde042ff71d7fb43dca01285)" workflows
+check_one "$ETKN_DIR/p115_api_patch.py" "$SITE/api/p115.py" "$(expect_of "$ETKN_DIR/p115_api_patch.py" bfeea366bff82be5c04f21f9383a8427)" p115_api
+check_one "$ETKN_DIR/p115_repository_patch.py" "$SITE/modules/organize/p115_repository.py" "$(expect_of "$ETKN_DIR/p115_repository_patch.py" 2fe702c35a54799951ccb612d2189d98)" p115_repository
+# 2026-11-24 #192783：115 预约位陈旧积压（并发扫描被取消后不退票 → 单次 list_files 干等 86~101 秒）
+check_one "$ETKN_DIR/p115_limiter_patch.py" "$SITE/integrations/p115.py" "$(expect_of "$ETKN_DIR/p115_limiter_patch.py" 82b6d365136d662f457681a58eefd9bc)" p115_limiter
+# 2026-11-29 入库通知重复：文件锁 90 秒去重（类型|标题 + 正文归一化哈希）+ 图片结果未知不补文本
+check_one "$ETKN_DIR/telegram_patch.py" "$SITE/modules/notifications/telegram.py" "$(expect_of "$ETKN_DIR/telegram_patch.py" 6990f04d67a702d2cc5b1c3894986ce3)" telegram
 check_db_params
 
 # 上游一致性：镜像内原版 vs 我们保存的 .orig 基准（改了就必须 rebase）
@@ -153,7 +163,14 @@ for spec in \
     "$ETKN_DIR/media_server.py.orig|$SITE/api/media_server.py|media_server" \
     "$ETKN_DIR/catalog.py.orig|$SITE/modules/media_server/catalog.py|catalog" \
     "$ETKN_DIR/handlers.py.orig|$SITE/platform/tasks/handlers.py|handlers" \
-    "$ETKN_DIR/deep_delete.py.orig|$SITE/modules/emby_events/deep_delete.py|deep_delete"
+    "$ETKN_DIR/deep_delete.py.orig|$SITE/modules/emby_events/deep_delete.py|deep_delete" \
+    "$ETKN_DIR/washing.py.orig|$SITE/modules/organize/washing.py|washing" \
+    "$ETKN_DIR/washing_recalculate.py.orig|$SITE/modules/organize/washing_recalculate.py|washing_recalc" \
+    "$ETKN_DIR/workflows.py.orig|$SITE/api/workflows.py|workflows" \
+    "$ETKN_DIR/p115_api.py.orig|$SITE/api/p115.py|p115_api" \
+    "$ETKN_DIR/p115_repository.py.orig|$SITE/modules/organize/p115_repository.py|p115_repository" \
+    "$ETKN_DIR/p115_integrations.py.orig|$SITE/integrations/p115.py|p115_limiter" \
+    "$ETKN_DIR/telegram.py.orig|$SITE/modules/notifications/telegram.py|telegram"
 do
     _orig="${spec%%|*}"; _rest="${spec#*|}"; _path="${_rest%%|*}"; _name="${_rest##*|}"
     _new="$TMPD/${_name}_new.py"
