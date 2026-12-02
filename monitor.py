@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.19.2 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.0 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
@@ -37,6 +37,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -105,7 +106,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.23.13'
+VERSION = 'v3.24.0'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -260,8 +261,8 @@ SETTINGS_DEFAULTS = {
     'vps_abtest_enabled': False,   # 定时 A/B 开关
     'vps_abtest_windows': ['20:30', '10:00'],   # A/B 窗口（HH:MM，±3 分钟内触发一次）
     'vps_apply_enabled': False,    # 允许一键改档（默认关，防误改线上节点）
-    'vps_proxy': 'http://172.24.0.1:10809',     # NAS 侧 hy2 客户端 HTTP 代理（v4 测速出口）
-    'vps_proxy_v6': 'http://172.24.0.1:10819',  # NAS 侧 hy2 IPv6 客户端代理（v6 测速出口）
+    'vps_proxy': '',                             # NAS 侧 hy2 客户端 HTTP 代理（v4 测速出口），如 http://172.x.x.1:10809
+    'vps_proxy_v6': '',                          # NAS 侧 hy2 IPv6 客户端代理（v6 测速出口）
     'vps_test_mb': 10,             # 单流测试体积（MB）
     'vps_test_conc': 8,            # 并发连接数
     # v3.18.19：喂料静置保护——源目录条目最近 N 秒内还在变动就先不搬（防搬半截）
@@ -275,6 +276,12 @@ SETTINGS_DEFAULTS = {
     'cd2_dav_url': '',             # 例：http://<CD2主机>:19798/dav
     'cd2_user': '',
     'cd2_pass': '',
+    # ---- v3.24 CloudDrive2 API（gRPC）通道：以后 115 操作走这里，WebDAV 仅作回退 ----
+    # CD2 只有 gRPC（service CloudDriveFileSrv，默认 19798），没有 REST；
+    # 令牌在 CD2 面板「设置 → API 令牌」生成，root_dir 给 /、权限全开。
+    'cd2_api_enabled': True,
+    'cd2_api_host': '',            # 例：<CD2主机>:19798（gRPC 端口，不是 /dav）
+    'cd2_api_token': '',
     # ---- v2.8 hosts 自动更新（域名漂移自愈） ----
     'hosts_enabled': False,        # hosts 自动巡检开关（默认关）
     # ---- v2.8.8 hosts 域名配置化：默认空=不监控；代码不再写死 shared 域 ----
@@ -409,7 +416,7 @@ def _auth_check(handler, parsed) -> bool:
 # 密码就会被写成字面量 "***" → CD2/路由器/企微全线认证失败，而且报错还指向别处
 # （CD2 密码变 *** 时，喂料报的是「源目录不可读，请检查 /cloud115 挂载」——查错了方向）。
 # 这里把「哪些是密钥」「什么值算掩码」集中定义，保存与载入两端各兜一道。
-_SECRET_KEYS = ('cd2_pass', 'router_pass', 'wecom_secret', 'wecom_token', 'wecom_aeskey',
+_SECRET_KEYS = ('cd2_pass', 'cd2_api_token', 'router_pass', 'wecom_secret', 'wecom_token', 'wecom_aeskey',
                 'relay_admin_pass', 'relay_api_key', 'access_pass', 'qb_pass')
 _MASK_RE = re.compile(r'^\s*[*·•]{3,}\s*$')     # *** / ****** / ··· 这类占位串
 
@@ -2016,9 +2023,56 @@ def _cd2_dav(method: str, path: str, dest: str = None, data: bytes = None,
 _NS_DAV = '{DAV:}'
 
 
-def _cd2_list_entries_meta(dav_dir: str):
-    """v3.18.19：同 _cd2_list_entries，另返回 {名字: mtime 秒}（取 getlastmodified）。
-    喂料静置保护要用——正在上传的夹/文件先别搬，避免整夹 MOVE 搬半截。"""
+# ============ v3.24 CloudDrive2 API（gRPC）主通道 ============
+# 2026-12-02 用户要求：凡与 115 网盘相关的操作/新增功能，一律走 CD2 的 API 令牌，
+# 不再用 WebDAV（每项一次 HTTP 请求，慢且容易撞 115 限流）。
+# CD2 对外只有 gRPC（service CloudDriveFileSrv，默认 19798），没有 REST 路由。
+# WebDAV 保留为回退：未配 token / 客户端初始化失败 / 单次调用抛错时自动降级，
+# 避免整条音乐链路因为一个通道故障就停摆。
+_CD2_API = {'cli': None, 'key': None, 'err': ''}
+
+
+def _cd2_api_cfg() -> tuple:
+    host = (os.environ.get('CD2_API_HOST') or SETTINGS.get('cd2_api_host') or '').strip()
+    tok = (os.environ.get('CD2_API_TOKEN') or SETTINGS.get('cd2_api_token') or '').strip()
+    return host, tok
+
+
+def _cd2_api():
+    """返回 CD2 gRPC 客户端；未配置或初始化失败返回 None（调用方回退 WebDAV）。"""
+    if not SETTINGS.get('cd2_api_enabled', True):
+        return None
+    host, tok = _cd2_api_cfg()
+    if not (host and tok):
+        return None
+    key = (host, tok)
+    if _CD2_API['cli'] is not None and _CD2_API['key'] == key:
+        return _CD2_API['cli']
+    try:
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cd2api')
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        import cd2grpc
+        _CD2_API['cli'] = cd2grpc.CD2(host=host, token=tok, timeout=180)
+        _CD2_API['key'] = key
+        _CD2_API['err'] = ''
+        print('[cd2api] 通道就绪 host=%s' % host, flush=True)
+    except Exception as e:
+        _CD2_API['err'] = str(e)[:160]
+        _CD2_API['cli'] = None
+        print('[cd2api] 初始化失败，回退 WebDAV：%s' % _CD2_API['err'], flush=True)
+    return _CD2_API['cli']
+
+
+def _cd2_chan_label() -> str:
+    """启动横幅/日志用：当前 115 操作走哪个通道。"""
+    if _cd2_api() is not None:
+        return "CD2 API(gRPC)"
+    return "CD2 WebDAV(回退)" if SETTINGS.get("cd2_dav_url") else "未配置"
+
+
+def _cd2_list_entries_meta_dav(dav_dir: str):
+    """v3.18.19 WebDAV 版：返回 (夹名列表, 散文件名列表, {名字: mtime 秒})。"""
     s, b = _cd2_dav('PROPFIND', dav_dir, depth='1')
     if s != 207:
         return None
@@ -2053,9 +2107,23 @@ def _cd2_list_entries_meta(dav_dir: str):
     return dirs, files, mt
 
 
+def _cd2_list_entries_meta(dav_dir: str):
+    """列第一层，返回 (夹名, 散文件名, {名字: mtime 秒})。API 通道优先，失败回退 WebDAV。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            items = c.list(dav_dir)
+            dirs = [i['name'] for i in items if i['is_dir']]
+            files = [i['name'] for i in items if not i['is_dir']]
+            mt = {i['name']: (i.get('mtime') or 0.0) for i in items}
+            return dirs, files, mt
+        except Exception as e:
+            print('[cd2api] 列目录失败 %s：%s（回退 WebDAV）' % (dav_dir, str(e)[:100]), flush=True)
+    return _cd2_list_entries_meta_dav(dav_dir)
+
+
 def _cd2_list_entries(dav_dir: str):
-    """WebDAV 列第一层（Depth=1，一次请求），返回 (夹名列表, 散文件名列表)。
-    v2.8.12：散视频文件与夹同权参与喂料——按 href 顺序分两类收集（CD2 返回序）。"""
+    """列第一层，返回 (夹名列表, 散文件名列表)。散文件与夹同权参与喂料。"""
     r = _cd2_list_entries_meta(dav_dir)
     return None if r is None else (r[0], r[1])
 
@@ -2066,27 +2134,110 @@ def _cd2_list_dirs(dav_dir: str) -> list:
     return None if r is None else r[0]
 
 
-def _cd2_move(src_dir: str, dst_dir: str, name: str) -> tuple:
-    """WebDAV MOVE 整夹移动（CD2 同挂载=115 秒级移动）。返回 (ok, err)。"""
+def _cd2_rename_path(dav_path: str, new_name: str) -> tuple:
+    """同目录改名。返回 (ok, err)。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            return c.rename(dav_path, new_name)
+        except Exception as e:
+            return False, str(e)[:80]
+    parent = dav_path.rstrip('/').rsplit('/', 1)[0]
+    s, _b = _cd2_dav('MOVE', dav_path, dest=parent.rstrip('/') + '/' + new_name)
+    return (s in (201, 204, 250)), ('' if s in (201, 204, 250) else 'HTTP %s' % s)
+
+
+def _cd2_move(src_dir: str, dst_dir: str, name: str, dst_name: str = None) -> tuple:
+    """整夹移动（115 侧秒级移动）。返回 (ok, err)。
+
+    v3.24：走 CD2 API。注意 API 的 conflictPolicy=Skip 在目标已存在时**静默返回成功
+    却什么都没搬**（2026-12-02 实测），所以这里先探目标、搬完再复核，语义与旧版
+    WebDAV 的 Overwrite:F → 412 保持一致。
+    dst_name 给定时搬过去再改名（v3.24 修：原来 allow_rename 拿新名当源名用，永远 404）。
+    """
     src = src_dir.rstrip('/') + '/' + name
-    dst = dst_dir.rstrip('/') + '/' + name
+    dst_name = dst_name or name
+    dst = dst_dir.rstrip('/') + '/' + dst_name
+    c = _cd2_api()
+    if c is not None:
+        try:
+            if any(i['name'] == dst_name for i in c.list(dst_dir.rstrip('/'))):
+                return False, f'{_clean_dir_name(dst_name)[:40]}：目标目录已存在同名文件夹'
+            renamed_back = False
+            if dst_name != name:
+                # 先在源目录改名再搬：目标端不会与已有同名夹相撞（v3.24 实测 move 后
+                # 立即 rename 会撞 115 异步，返回 NOT_FOUND）
+                rok, rerr = c.rename(src, dst_name)
+                if not rok:
+                    return False, f'{_clean_dir_name(name)[:40]}：改名失败 {rerr[:60]}'
+                src = src_dir.rstrip('/') + '/' + dst_name
+                renamed_back = True
+            ok, err = c.move([src], dst_dir.rstrip('/'), policy='skip')
+            if not ok and renamed_back:
+                try:
+                    c.rename(src, name)
+                except Exception:
+                    pass
+        except Exception as e:
+            _t = str(e)
+            if 'NOT_FOUND' in _t:
+                return False, f'{_clean_dir_name(name)[:40]}：HTTP 404 源已不存在'
+            return False, f'{_clean_dir_name(name)[:40]}：CD2 API {_t[:80]}'
+        if not ok:
+            return False, f'{_clean_dir_name(name)[:40]}：{err[:80] or "CD2 移动失败"}'
+        try:
+            if any(i['name'] == dst_name for i in c.list(dst_dir.rstrip('/'))):
+                return True, ''
+        except Exception:
+            return True, ''
+        return False, f'{_clean_dir_name(name)[:40]}：CD2 报成功但目标未出现'
     s, b = _cd2_dav('MOVE', src, dest=dst)
     if s in (201, 204, 250):
         return True, ''
     if s == 412:   # v3.18.14：Overwrite:F → 目标已存在同名文件夹
-        return False, f'{_clean_dir_name(name)[:40]}：目标目录已存在同名文件夹'
+        return False, f'{_clean_dir_name(dst_name)[:40]}：目标目录已存在同名文件夹'
     return False, f'{_clean_dir_name(name)[:40]}：HTTP {s} {(b or b"")[:60].decode(errors="replace", ).strip()}'
 
 
+def _cd2_move_path(src_path: str, dst_dir: str) -> tuple:
+    """单文件/单目录移动：src_path 搬到 dst_dir 下同名。返回 (ok, err)。"""
+    name = src_path.rstrip('/').rsplit('/', 1)[-1]
+    c = _cd2_api()
+    if c is not None:
+        try:
+            if any(i['name'] == name for i in c.list(dst_dir.rstrip('/'))):
+                return False, f'{name[:40]}：目标已存在同名项'
+            ok, err = c.move([src_path], dst_dir.rstrip('/'), policy='skip')
+            return (True, '') if ok else (False, err[:80] or 'CD2 移动失败')
+        except Exception as e:
+            _t = str(e)
+            if 'NOT_FOUND' in _t:
+                return False, f'{name[:40]}：HTTP 404 源已不存在'
+            return False, f'{name[:40]}：CD2 API {_t[:80]}'
+    s, _b = _cd2_dav('MOVE', src_path, dest=dst_dir.rstrip('/') + '/' + name)
+    return (s in (201, 204, 250)), ('' if s in (201, 204, 250) else 'HTTP %s' % s)
+
+
 def _cd2_exists(dst_dir: str, name: str) -> bool:
-    """目标同名夹探测（PROPFIND Depth=0）。"""
+    """目标同名夹探测。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            return any(i['name'] == name for i in c.list(dst_dir.rstrip('/')))
+        except Exception:
+            return False
     s, _b = _cd2_dav('PROPFIND', dst_dir.rstrip('/') + '/' + name, depth='0')
     return s in (207, 200)
 
 
 def _cd2_is_empty(dav_dir: str) -> bool:
-    """目录是否为空：PROPFIND Depth=1 只回自己一条 href 即空。
-    探测失败一律按「非空」处理——宁可不动，也绝不误删有内容的目录。"""
+    """目录是否为空。探测失败一律按「非空」处理——宁可不动，也绝不误删有内容的目录。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            return len(c.list(dav_dir)) == 0
+        except Exception:
+            return False
     s, b = _cd2_dav('PROPFIND', dav_dir, depth='1')
     if s not in (207, 200):
         return False
@@ -2095,9 +2246,28 @@ def _cd2_is_empty(dav_dir: str) -> bool:
 
 
 def _cd2_del_dir(dav_dir: str) -> bool:
-    """删目录（只在确认为空后调用）。"""
+    """删目录（只在确认为空后调用）。默认进 115 回收站，可还原。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            ok, _e = c.delete([dav_dir.rstrip('/')])
+            return bool(ok)
+        except Exception:
+            return False
     s, _b = _cd2_dav('DELETE', dav_dir)
     return s in (200, 204, 404)
+
+
+def _cd2_del_path(dav_path: str) -> bool:
+    """删单个文件/目录（进 115 回收站）。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            ok, _e = c.delete([dav_path])
+            return bool(ok)
+        except Exception:
+            return False
+    return _cd2_dav('DELETE', dav_path)[0] in (200, 204, 404)
 
 
 # ================= v2.7 自动喂料（清空提醒后自动分批转移） =================
@@ -2301,7 +2471,7 @@ def _feed_move_batch(src: str, dst: str, picks: list, allow_rename: bool = False
             if not ok and allow_rename:
                 for _i in range(2, 6):
                     alt = '%s (%d)' % (name, _i)
-                    ok2, e2b = _cd2_move(src, dst, alt)
+                    ok2, e2b = _cd2_move(src, dst, name, dst_name=alt)
                     if ok2:
                         print('[move] 目标已有同名夹，改名搬运：%s → %s' % (name, alt), flush=True)
                         ok, e2, name = True, '', alt
@@ -2491,6 +2661,20 @@ def _cd2_reason_of(s, b) -> str:
 
 def _cd2_probe_reason(src: str) -> str:
     """v3.18.1：源目录读不到时实探一次，给出**真实原因**（认证 / 连接 / 路径）。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            c.list(src)
+            return '原因：目录可读（上一轮的失败可能是瞬时抖动）'
+        except Exception as e:
+            _t = str(e)
+            if 'UNAUTHENTICATED' in _t or 'PERMISSION_DENIED' in _t:
+                return '原因：CD2 API 令牌无效或无权限（设置页「CD2 API 令牌」）'
+            if 'NOT_FOUND' in _t:
+                return '原因：CD2 里找不到该目录（路径或名称已变）'
+            if 'UNAVAILABLE' in _t or 'DEADLINE_EXCEEDED' in _t:
+                return '原因：CD2 API 连不上（%s）' % (_cd2_api_cfg()[0] or '未配置地址')
+            return '原因：CD2 API %s' % _t[:80]
     s, b = _cd2_dav('PROPFIND', src, depth='0', timeout=8)
     return '原因：' + _cd2_reason_of(s, b)
 
@@ -3464,10 +3648,18 @@ def _ext_of(name: str) -> str:
 
 
 def _cd2_list_raw(dav_dir: str) -> tuple:
-    """depth=1 列目录，返回 (子夹名, 文件名)，名字已 URL 解码。
+    """列一层目录，返回 (子夹名, 文件名)。
 
-    CD2 的 WebDAV 不支持 Depth: infinity（403），只能逐层列；这里只做一层。
+    v3.24 起 API 优先；WebDAV 只做回退（CD2 的 WebDAV 不支持 Depth: infinity，只能逐层列）。
     """
+    c = _cd2_api()
+    if c is not None:
+        try:
+            items = c.list(dav_dir)
+            return ([i['name'] for i in items if i['is_dir']],
+                    [i['name'] for i in items if not i['is_dir']])
+        except Exception as e:
+            print('[cd2api] 列目录失败 %s：%s（回退 WebDAV）' % (dav_dir, str(e)[:100]), flush=True)
     from urllib.parse import unquote
     s, b = _cd2_dav('PROPFIND', dav_dir, depth='1')
     if s not in (207, 200):
@@ -3570,6 +3762,12 @@ _CUE_BACKUP_DIR = '/115/待整理音乐/_备份-cue-log'   # 失效 cue/log 的�
 
 def _cd2_mkcol(dav_dir: str, name: str) -> bool:
     """在 dav_dir 下建子目录（已存在也算成功）。"""
+    c = _cd2_api()
+    if c is not None:
+        try:
+            return bool(c.mkdir(dav_dir.rstrip('/') + '/' + name))
+        except Exception:
+            return False
     s, _b = _cd2_dav('MKCOL', dav_dir.rstrip('/') + '/' + name)
     return s in (200, 201, 204, 301, 405)
 
@@ -3628,8 +3826,8 @@ def _staging_cue_fix(dry_run: bool = False) -> dict:
                 except Exception:
                     pass
                 for c in cues:
-                    ok, _e = _cd2_dav('MOVE', lv_dir + '/' + quote(c), dest=tdir + '/' + c)
-                    if ok in (201, 204, 250):
+                    ok, _e = _cd2_move_path(lv_dir + '/' + c, tdir)
+                    if ok:
                         res['moved'].append(label + '/' + c)
                     time.sleep(0.5)
             if hit:
@@ -3656,7 +3854,7 @@ def _staging_purge_junk(dry_run: bool = False) -> dict:
         return res
     for f in files:
         if _ext_of(f) in _JUNK_EXT:
-            if not dry_run and _cd2_dav('DELETE', dst + '/' + quote(f))[0] in (200, 204, 404):
+            if not dry_run and _cd2_del_path(dst + '/' + f):
                 res['junk_files'] += 1
                 time.sleep(0.5)
     busy = _queued_album_dirs()
@@ -3700,7 +3898,7 @@ def _source_purge_junk(settle_sec: int = 1800, dry_run: bool = False) -> dict:
     now = time.time()
     for f in files:
         if _ext_of(f) in _JUNK_EXT and now - (mt.get(f) or 0) >= settle_sec:
-            if dry_run or _cd2_dav('DELETE', src + '/' + quote(f))[0] in (200, 204, 404):
+            if dry_run or _cd2_del_path(src + '/' + f):
                 res['junk_files'] += 1
                 time.sleep(0.5)
     for d in dirs:
@@ -7069,6 +7267,45 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_apk(self, p):
+        """只读下发 data/apk 下的安装包；支持 Range 以便手机上断点续传。"""
+        name = os.path.basename(p)
+        if not name or name.startswith('.'):
+            return self._send(404, b'not found', 'text/plain')
+        path = os.path.join('/app/data/apk', name)
+        if not os.path.isfile(path):
+            return self._send(404, b'not found', 'text/plain')
+        size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        m = re.match(r'bytes=(\d*)-(\d*)', self.headers.get('Range') or '')
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            start = max(0, min(start, size - 1))
+            end = max(start, min(end, size - 1))
+            code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/vnd.android.package-archive')
+        self.send_header('Content-Length', str(length))
+        self.send_header('Accept-Ranges', 'bytes')
+        if code == 206:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.send_header('Content-Disposition', 'attachment; filename="%s"' % name)
+        self.end_headers()
+        with open(path, 'rb') as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(256 * 1024, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
     def _send(self, code, body: bytes, ctype='application/json; charset=utf-8'):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
@@ -7098,6 +7335,8 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         if p == '/wecom/callback':        # v2.9.5 企微回调 URL 校验（GET 回明文 echostr）
             return self._wecom_cb_get(u)
+        if p.startswith('/apk/'):         # v3.20.6：APK 分发（只读 data/apk 目录，支持 Range）
+            return self._serve_apk(p)
         if not self._authed(u):           # v3.18.1：访问口令（未设口令时恒放行）
             return self._deny()
         if p in ('/', '/index.html'):
@@ -7335,6 +7574,8 @@ class Handler(BaseHTTPRequestHandler):
             d['webhook_masked'] = ''
         d['cd2_pass_set'] = bool(d.get('cd2_pass'))   # v3.18.1：补掩码位（原缺，前端无法显示「已保存」）
         d.pop('cd2_pass', None)         # v2.8：CD2 密码永不回传前端（留空=不修改）
+        d['cd2_api_token_set'] = bool(d.get('cd2_api_token'))   # v3.24：API 令牌同样只回布尔位
+        d.pop('cd2_api_token', None)
         d['router_pass_set'] = bool(d.get('router_pass'))  # v2.8.10：掩码态回传
         d.pop('router_pass', None)      # v2.8.10：路由器 SSH 密码同样不回传
         # v2.9.5 企微三件套（Secret / 回调 Token / EncodingAESKey）永不回传前端，
@@ -7400,6 +7641,8 @@ class Handler(BaseHTTPRequestHandler):
         _warn_items = []                # v3.18.1：被拒绝的输入收集起来，随响应回传（不再静默吞掉）
         _secrets_before = {_k: SETTINGS.get(_k) for _k in _SECRET_KEYS}   # 终点兜底用
         _cd2_before = {_k: SETTINGS.get(_k) for _k in ('cd2_dav_url', 'cd2_user', 'cd2_pass')}
+        _cd2api_before = {_k: SETTINGS.get(_k) for _k in
+                          ('cd2_api_enabled', 'cd2_api_host', 'cd2_api_token')}
         if 'webhook_url' in b and isinstance(b['webhook_url'], str):
             SETTINGS['webhook_url'] = b['webhook_url'].strip()
         for k in ('push_enabled', 'feishu_enabled', 'alert_500_enabled', 'alert_speed_enabled',
@@ -7410,7 +7653,7 @@ class Handler(BaseHTTPRequestHandler):
                   'mxfer_fixed_enabled',
                   'junk_sweep_enabled',
                   'junk_sweep_src',
-                  'cue_fix_enabled',
+                  'cue_fix_enabled', 'cd2_api_enabled',
                   'auto_restart_enabled', 'hosts_enabled',
                   'wecom_enabled',
                   'alert_loop_enabled', 'auto_cancel_enabled'):   # v3.18.9 空转告警/自动取消
@@ -7479,6 +7722,17 @@ class Handler(BaseHTTPRequestHandler):
                 SETTINGS['cd2_dav_url'] = u
         if 'cd2_user' in b and isinstance(b['cd2_user'], str):
             SETTINGS['cd2_user'] = b['cd2_user'].strip()
+        # v3.24 CD2 API（gRPC）：地址直写；令牌「空或掩码=保留原值」
+        if 'cd2_api_host' in b and isinstance(b['cd2_api_host'], str):
+            _h = b['cd2_api_host'].strip()
+            if not _h or ':' in _h:
+                SETTINGS['cd2_api_host'] = _h
+            else:
+                _warn_items.append('CD2 API 地址要写成 主机:端口，已忽略')
+        if b.get('cd2_api_token'):
+            _tk = str(b['cd2_api_token']).strip()
+            if _tk and '***' not in _tk:
+                SETTINGS['cd2_api_token'] = _tk
         if b.get('cd2_pass'):               # 密码：留空=不修改（前端 undefined 则整个键缺失）
             # v3.18.1：掩码串「***」绝不当成密码落盘。曾经踩到：设置页把显示掩码回填进输入框，
             # 保存时原样提交 → cd2_pass 变成字面量 "***" → WebDAV 全部 401 →
@@ -7562,7 +7816,26 @@ class Handler(BaseHTTPRequestHandler):
         # 旧版（v2.9.8）菜单里没有动态 URL，所以没有这套逻辑；现在按指纹判断，没变就不打扰企微。
         # v3.18.1：改动 CD2 连接参数时**当场实测一次**，把问题挡在保存这一步。
         # 之前 CD2 密码被写坏，用户是几天后从「喂料失败」告警里才知道的，而且指错了方向。
-        if any(_k in b for _k in ('cd2_dav_url', 'cd2_user', 'cd2_pass')):
+        if any(_k in b for _k in ('cd2_api_enabled', 'cd2_api_host', 'cd2_api_token')):
+            _CD2_API['cli'] = None; _CD2_API['key'] = None      # 强制按新配置重建
+            _ac = _cd2_api()
+            _apath = (SETTINGS.get('mxfer_src_dir') or SETTINGS.get('feed_src_dir')
+                      or '/115')
+            _aerr = ''
+            if _ac is None:
+                if SETTINGS.get('cd2_api_token'):
+                    _aerr = _CD2_API['err'] or '客户端初始化失败'
+            else:
+                try:
+                    _ac.list(_apath)
+                except Exception as _e:
+                    _aerr = str(_e)[:120]
+            if _aerr:
+                for _k, _v in _cd2api_before.items():
+                    SETTINGS[_k] = _v
+                _CD2_API['cli'] = None; _CD2_API['key'] = None
+                _warn_items.append('CD2 API 验证失败，已保留原配置：' + _aerr)
+        if SETTINGS.get('cd2_dav_url') and any(_k in b for _k in ('cd2_dav_url', 'cd2_user', 'cd2_pass')):
             _cs, _cb = _cd2_dav('PROPFIND', SETTINGS.get('feed_src_dir') or '/', depth='0',
                                 timeout=8)
             if _cs != 207:
@@ -8201,7 +8474,7 @@ def main():
     srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     print(f'etkn-monitor {VERSION}，端口 {port}，快轮询 {FAST_INTERVAL}s（活跃队列）/'
           f'慢轮询 {POLL_INTERVAL}s（全量），ETA 窗口 {ETA_WINDOW_MIN}min，'
-          f'喂料=CD2 WebDAV 通道（兜底轮询 {FEED_FALLBACK_INTERVAL}s），hosts 巡检=每小时',
+          f'115 通道={_cd2_chan_label()}（兜底轮询 {FEED_FALLBACK_INTERVAL}s），hosts 巡检=每小时',
           flush=True)
     srv.serve_forever()
 

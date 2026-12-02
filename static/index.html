@@ -13,7 +13,7 @@ try{
 </script>
 <style>
 /* ===================================================================
-   ETKN 监控 · 界面 v3.19.3 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
+   ETKN 监控 · 界面 v3.24.0 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
    —— 视觉层全部重做：极光背景 / 玻璃拟态 / 光晕 / 层级与动效。
    —— 契约不变：保留全部类名，且保留 JS 直接引用的 CSS 变量
       （--acc --bad --ok --warn --sub --dim --toast-*-{bg,tx,bd}）。
@@ -654,6 +654,9 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>喂料转移后延迟秒数<span class="why">隔 N 秒触发整理，0=立即</span></label><input type="number" id="cfgFeedDelay" min="0" style="max-width:120px"></div>
         <div class="setrow"><label>CD2 WebDAV 地址<span class="why">CloudDrive2 挂载通道</span></label><input type="text" id="cfgCd2Url" style="max-width:340px" placeholder="http://&lt;CD2主机&gt;:19798/dav"></div>
         <div class="setrow"><label>CD2 账号 / 密码<span class="why">密码留空=不修改</span></label><div class="setbox"><input type="text" id="cfgCd2User" style="max-width:220px" placeholder="CloudDrive2 登录邮箱"><input type="password" id="cfgCd2Pass" style="max-width:200px" placeholder="留空=不修改"></div></div>
+        <div class="setrow"><label>使用 CD2 API 通道<span class="why">推荐开启：走 CD2 的 gRPC 接口（令牌），比 WebDAV 快且更省 115 配额；上面账号/密码仅作回退</span></label><label class="switch"><input type="checkbox" id="cfgCd2ApiOn"><span class="slider"></span></label></div>
+        <div class="setrow"><label>CD2 API 地址<span class="why">主机:端口，CD2 的 gRPC 端口（不是 /dav）</span></label><input type="text" id="cfgCd2ApiHost" style="max-width:260px" placeholder="&lt;CD2主机&gt;:19798"></div>
+        <div class="setrow"><label>CD2 API 令牌<span class="why">CD2 面板「设置 → API 令牌」生成；留空=不修改</span></label><input type="password" id="cfgCd2ApiToken" style="max-width:420px" placeholder="留空=不修改"></div>
         <div class="setgroup" data-g="41" onclick="tglGroup(this)">【定时转移】（独立功能，与喂料互不共用参数）<span class="tgl">▶</span></div>
         <div class="setrow"><label>定时转移开关<span class="why">只管本组；与上面「自动喂料」互不影响</span></label><label class="switch"><input type="checkbox" id="cfgXOn"><span class="slider"></span></label></div>
         <div class="setrow"><label>原文件夹（115）<span class="why">要搬走的文件/文件夹放这里（CD2 WebDAV 路径）</span></label><input type="text" id="cfgXSrc" style="max-width:340px" placeholder="/115/待搬目录"></div>
@@ -689,8 +692,8 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>允许一键改档<span class="why">关闭时面板只能测、不能写 VPS 配置；写入后变差会自动回滚</span></label><label class="switch"><input type="checkbox" id="cfgVApply"><span class="slider"></span></label></div>
         <div class="setrow"><label>采集间隔<span class="why">默认 5 分钟</span></label><div class="setbox"><input type="number" id="cfgVIv" min="1" max="1440" style="max-width:110px"><span class="sub">分钟</span></div></div>
         <div class="setrow"><label>A/B 窗口<span class="why">HH:MM，逗号分隔；命中窗口 ±3 分钟内跑一轮</span></label><input type="text" id="cfgVWin" style="max-width:260px" placeholder="20:30,10:00"></div>
-        <div class="setrow"><label>v4 测速出口<span class="why">NAS 宿主 hy2 客户端的 HTTP 代理（容器视角）</span></label><input type="text" id="cfgVProxy" style="max-width:280px" placeholder="http://172.24.0.1:10809"></div>
-        <div class="setrow"><label>v6 测速出口<span class="why">NAS 宿主 hy2 IPv6 客户端的 HTTP 代理（hy2-client-v6 服务，0.0.0.0:10819）</span></label><input type="text" id="cfgVProxy6" style="max-width:280px" placeholder="http://172.24.0.1:10819"></div>
+        <div class="setrow"><label>v4 测速出口<span class="why">NAS 宿主 hy2 客户端的 HTTP 代理（容器视角）</span></label><input type="text" id="cfgVProxy" style="max-width:280px" placeholder="http://192.168.1.10:10809"></div>
+        <div class="setrow"><label>v6 测速出口<span class="why">NAS 宿主 hy2 IPv6 客户端的 HTTP 代理（hy2-client-v6 服务，0.0.0.0:10819）</span></label><input type="text" id="cfgVProxy6" style="max-width:280px" placeholder="http://192.168.1.10:10819"></div>
         <div class="setrow"><label>测试体积 / 并发<span class="why">单流每次 N MB；并发 M 路</span></label><div class="setbox"><input type="number" id="cfgVMb" min="1" max="100" style="max-width:100px"><span class="sub">MB</span><input type="number" id="cfgVConc" min="1" max="32" style="max-width:90px"><span class="sub">路</span></div></div>
         <div class="setrow"><label>目标（JSON）<span class="why">kind=hy2 才可改档；密码回传显示 ***，留 *** 表示不改</span></label><textarea id="cfgVTargets" rows="10" style="width:100%;max-width:760px;font-family:ui-monospace,monospace;font-size:12px"></textarea></div>
         <div class="setrow"><label>保存 / 自检<span class="why">保存后立即采一轮</span></label><div class="setbox"><button class="act" onclick="vpsSaveCfg()">保存链路配置</button><button class="act" onclick="vpsProbeNow()">立即采集</button><span class="sub" id="vpsCfgMsg">—</span></div></div>
@@ -1376,6 +1379,10 @@ async function cfgLoad(){
     document.getElementById('cfgCd2User').value=d.cd2_user||'';
     document.getElementById('cfgCd2Pass').value='';   // v3.18.0：清空（原完全未处理→保存后残留输入值）
     document.getElementById('cfgCd2Pass').placeholder=d.cd2_pass_set?'已保存（留空=不修改）':'留空=不修改';
+    document.getElementById('cfgCd2ApiOn').checked=d.cd2_api_enabled!==false;
+    document.getElementById('cfgCd2ApiHost').value=d.cd2_api_host||'';
+    document.getElementById('cfgCd2ApiToken').value='';
+    document.getElementById('cfgCd2ApiToken').placeholder=d.cd2_api_token_set?'已保存（留空=不修改）':'留空=不修改';
     document.getElementById('cfgFeedSrc').value=d.feed_src_dir||'';
     document.getElementById('cfgFeedDst').value=d.feed_dst_dir||'';
     document.getElementById('cfgFeedLim').value=d.feed_batch_limit??500;
@@ -1487,6 +1494,9 @@ async function cfgSave(){
         cd2_dav_url:document.getElementById('cfgCd2Url').value.trim(),
         cd2_user:document.getElementById('cfgCd2User').value.trim(),
         cd2_pass:document.getElementById('cfgCd2Pass').value||undefined,
+        cd2_api_enabled:document.getElementById('cfgCd2ApiOn').checked,
+        cd2_api_host:document.getElementById('cfgCd2ApiHost').value.trim(),
+        cd2_api_token:document.getElementById('cfgCd2ApiToken').value||undefined,
         feed_src_dir:document.getElementById('cfgFeedSrc').value.trim(),
         feed_dst_dir:document.getElementById('cfgFeedDst').value.trim(),
         feed_batch_limit:+document.getElementById('cfgFeedLim').value||500,
@@ -1543,6 +1553,7 @@ async function cfgSave(){
     if(r.ok){document.getElementById('cfgUrl').value=d.webhook_url||'';document.getElementById('cfgUrl').placeholder=d.webhook_masked||'…';
       document.getElementById('cfgWxSecret').value='';document.getElementById('cfgWxSecret').placeholder=d.wecom_secret_set?'已保存（留空=不修改）':'留空=不修改';
       document.getElementById('cfgCd2Pass').value='';document.getElementById('cfgCd2Pass').placeholder=d.cd2_pass_set?'已保存（留空=不修改）':'留空=不修改';
+      document.getElementById('cfgCd2ApiToken').value='';document.getElementById('cfgCd2ApiToken').placeholder=d.cd2_api_token_set?'已保存（留空=不修改）':'留空=不修改';
       document.getElementById('cfgWxToken').value='';document.getElementById('cfgWxToken').placeholder=d.wecom_token_set?'已保存（留空=不修改）':'留空=不修改';
       document.getElementById('cfgWxAes').value='';document.getElementById('cfgWxAes').placeholder=d.wecom_aeskey_set?'已保存（留空=不修改）':'留空=不修改';
       wxSyncCb();
