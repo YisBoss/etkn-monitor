@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.24.2 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.3 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
@@ -106,7 +106,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.24.2'
+VERSION = 'v3.24.3'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -6844,14 +6844,22 @@ def etkn_self_probe() -> dict:
         except Exception as exc:
             out['center']['link'] = {'host': _ch, 'ms': None, 'status': None, 'ok': False,
                                      'verdict': '探测失败：%s' % str(exc)[:60], 'via': ''}
+    # v3.24.3：configured 在 OSM 启动初期/探测抖动时会短暂为 null/false，
+    # 但配置里 enabled=true 就必须以配置为准，别把「探测没回来」显示成「未启用」。
+    _cfg_enabled = ((sp.get('configuration') or {}).get('enabled'))
+    _configured = c.get('configured')
+    if _configured is None:
+        _configured = _cfg_enabled
     if c['banned']:
         out['verdict'] = '账号已被封禁'
-    elif not c['configured']:
+    elif _configured is False and _cfg_enabled is False:
         out['verdict'] = '共享中心未启用'
+    elif _configured is False and _cfg_enabled is not False:
+        out['verdict'] = '中心状态探测异常（配置为启用）'
     elif not c['connected']:
         out['verdict'] = '中心未连接'
     elif c['signing_online'] is not True:
-        out['verdict'] = '签名异常（%s）' % (c['reason'] or '原因未知')
+        out['verdict'] = '签名不可用（%s）' % (c['reason'] or '原因未知')
     else:
         out['verdict'] = '正常'
         out['ok'] = True
