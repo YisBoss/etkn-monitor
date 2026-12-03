@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.24.3 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.4 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
@@ -106,7 +106,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.24.3'
+VERSION = 'v3.24.4'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -6863,6 +6863,15 @@ def etkn_self_probe() -> dict:
     else:
         out['verdict'] = '正常'
         out['ok'] = True
+    # v3.24.4：三档色。签名不可用但中心已连接、心跳 ok 时降为 warn（黄），
+    # 不再整条判红——这类是中心侧签名接口不可达，不影响心跳/信用/WS。
+    if out['ok']:
+        out['level'] = 'ok'
+    elif (c.get('connected') and (c.get('heartbeat') == 'ok')
+          and c.get('signing_online') is not True and not c.get('banned')):
+        out['level'] = 'warn'
+    else:
+        out['level'] = 'error'
     return out
 
 

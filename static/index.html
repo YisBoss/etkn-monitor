@@ -13,7 +13,7 @@ try{
 </script>
 <style>
 /* ===================================================================
-   ETKN 监控 · 界面 v3.24.3 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
+   ETKN 监控 · 界面 v3.24.4 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
    —— 视觉层全部重做：极光背景 / 玻璃拟态 / 光晕 / 层级与动效。
    —— 契约不变：保留全部类名，且保留 JS 直接引用的 CSS 变量
       （--acc --bad --ok --warn --sub --dim --toast-*-{bg,tx,bd}）。
@@ -985,8 +985,9 @@ function spSelfHtml(s){
       parts.push(`本周离线 ${(c.offline_seconds/3600).toFixed(1)}/${(c.limit_seconds/3600)}h`);
   }
   if(parts.length===0)parts.push('@'+esc(s.ts||''));
+  const _lv=(s.level==='ok'||s.level==='warn'||s.level==='error')?s.level:(s.ok?'ok':'error');
   return `<div class="sub" style="margin:6px 0 6px;line-height:1.6">`
-    +`<span class="dot" style="background:var(--${s.ok?'ok':'bad'})"></span>`
+    +`<span class="dot" style="background:var(--${_lv==='ok'?'ok':_lv==='warn'?'warn':'bad'})"></span>`
     +`<b>ETKN 自身：${esc(s.verdict||'')}</b>　${parts.join(' · ')}</div>`;
 }
 /* v2.9.2.11：把「一轮结果的完整卡片 HTML」抽出来，手动测速与首屏回填共用。
