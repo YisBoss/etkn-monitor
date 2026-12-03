@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.24.1 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.2 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
@@ -106,7 +106,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.24.1'
+VERSION = 'v3.24.2'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = os.environ.get('ETKN_USERNAME', '')
@@ -282,6 +282,11 @@ SETTINGS_DEFAULTS = {
     'cd2_api_enabled': True,
     'cd2_api_host': '',            # 例：<CD2主机>:19798（gRPC 端口，不是 /dav）
     'cd2_api_token': '',
+    # ---- v3.24.1 只读统计侧车（em-pgq）：直连 etkn-db 精确统计 新增/洗版/失败/未识别 ----
+    # OSM 的 /api/p115/records 过滤参数不可靠（processed_from 被忽略、limit 固定 15），
+    # 「本批入库」要区分「新增」与「洗版替换」只能直接读 organize.records。
+    'pgq_enabled': True,
+    'pgq_url': 'http://pgq:8630',
     # ---- v2.8 hosts 自动更新（域名漂移自愈） ----
     'hosts_enabled': False,        # hosts 自动巡检开关（默认关）
     # ---- v2.8.8 hosts 域名配置化：默认空=不监控；代码不再写死 shared 域 ----
@@ -5065,6 +5070,27 @@ def _is_music_task(t: dict) -> bool:
     if params.get('task_key') == 'organize-music' or params.get('module_key') == 'organize-music':
         return True
     return (t.get('display_title') or '').startswith(MUSIC_PREFIXES)
+
+
+def _run_counts(t: dict):
+    """OSM(0.0.6) 起任务列表不再下发 succeeded_count/failed_count/active_count，
+    改为 summary{total,succeeded,failed,active,cancelled,skipped} + item_count。
+    统一取数：返回 (media, ok, bad, cnt)。
+    - media：该 run 的条目数（刮削入库的 item_count 就是入库媒体数）
+    - ok/bad：媒体成功/失败数
+    - cnt：任意推进计数（静止检测用，summary 任一状态变化都算推进）
+    """
+    s = t.get('summary') or {}
+    media = int(t.get('item_count') or 0)
+    if s:
+        ok = int(s.get('succeeded') or 0)
+        bad = int(s.get('failed') or 0)
+        cnt = sum(int(s.get(k) or 0) for k in
+                  ('total', 'succeeded', 'failed', 'active', 'cancelled', 'skipped'))
+        return media, ok, bad, cnt
+    ok = int(t.get('succeeded_count') or 0)
+    bad = int(t.get('failed_count') or 0)
+    return media, ok, bad, ok + bad + int(t.get('active_count') or 0)
 STALL_GRACE_MIN = 30          # 大文件宽限阈值（分钟）
 STALL_GRACE_RUNTIME_MIN = 60  # 触发宽限的运行时长下限（分钟）
 
@@ -5150,10 +5176,9 @@ def check_organize_running(now=None):
     org = [t for t in items if (t.get('display_title') or '').startswith(ORGANIZE_PREFIXES)]
     cur = {}
     for t in org:
-        cnt = ((t.get('succeeded_count') or 0) + (t.get('failed_count') or 0)
-               + (t.get('active_count') or 0))
-        cur[t['id']] = {'title': t.get('display_title') or '', 'item': t.get('item_count') or 0,
-                        'ok': t.get('succeeded_count') or 0, 'bad': t.get('failed_count') or 0,
+        _m, _ok, _bad, cnt = _run_counts(t)
+        cur[t['id']] = {'title': t.get('display_title') or '', 'item': _m,
+                        'ok': _ok, 'bad': _bad,
                         'cnt': cnt, 'started_at': t.get('started_at') or ''}
     for rid, c in cur.items():                    # 每任务一次日志尾时间（判据主信号，判据与快照共用）
         info = _log_last_time(rid)
@@ -5165,11 +5190,10 @@ def check_organize_running(now=None):
     for t in items:
         if not _is_music_task(t):
             continue
-        cnt = ((t.get('succeeded_count') or 0) + (t.get('failed_count') or 0)
-               + (t.get('active_count') or 0))
-        mcur[t['id']] = {'title': t.get('display_title') or '', 'item': t.get('item_count') or 0,
-                         'ok': t.get('succeeded_count') or 0, 'bad': t.get('failed_count') or 0,
-                         'cnt': cnt, 'started_at': t.get('started_at') or ''}
+        _m2, _ok2, _bad2, _cnt2 = _run_counts(t)
+        mcur[t['id']] = {'title': t.get('display_title') or '', 'item': _m2,
+                         'ok': _ok2, 'bad': _bad2, 'cnt': _cnt2,
+                         'started_at': t.get('started_at') or ''}
     for rid, c in mcur.items():
         info = _log_last_time(rid)
         c['last_at'] = info[0] if info else None
@@ -5257,8 +5281,9 @@ def check_organize_running(now=None):
                                                  'err': (t.get('failure_summary') or '')[:60]})
                             else:
                                 t_cancelled += 1
-                            m_ok += int(t.get('succeeded_count') or 0)
-                            m_bad += int(t.get('failed_count') or 0)
+                            _mm, _oo, _bb, _cc = _run_counts(t)
+                            m_ok += _oo
+                            m_bad += _bb
                         elif ttl.startswith(FLOW_PREFIXES):
                             fk = '手动' if ttl.startswith('手动整理') else '网盘'
                             fc = flow_cnt.setdefault(fk, [0, 0, 0])
@@ -5369,7 +5394,15 @@ def check_organize_running(now=None):
             if not batch['done'] and not batch['m_ok'] and (_mcnt[0] or _mcnt[1] or _mcnt[2]):
                 lines.append(f'本批入库：0 视频任务 · 0 媒体（本批只有音乐整理，见下行）· {_fail_bits}')
             else:
-                lines.append(f'本批入库：{batch["done"]} 任务 · {batch["m_ok"]} 媒体 · {_fail_bits}')
+                _split = _pgq_stats(batch['started_at']) if batch['started_at'] else None
+                _extra = ''
+                if _split and _split.get('success'):
+                    # 侧车口径（records 实际落库数）与任务口径差异过大时不显示拆分，免得两个数互相打架
+                    _okn = _split.get('success') or 0
+                    if abs(_okn - batch['m_ok']) <= max(3, int(_okn * 0.15)):
+                        _extra = '（新增 %d · 洗版 %d）' % (_split.get('new', 0),
+                                                          _split.get('rewrite', 0))
+                lines.append(f'本批入库：{batch["done"]} 任务 · {batch["m_ok"]} 媒体{_extra} · {_fail_bits}')
             if flow_bits:
                 lines.append('流程任务：' + ' · '.join(flow_bits))
             if batch['started_at']:
@@ -5613,8 +5646,50 @@ def login() -> str:
     return ck
 
 
+_PGQ_CACHE = {}
+
+
+def _pgq_stats(since):
+    """v3.24.1：只读统计侧车 em-pgq 的 /stats（直连 etkn-db 读 organize.records）。
+
+    返回 dict（success/new/rewrite/failed/unrecognized/dup/wash_skip/unrecognized_real），
+    侧车不可用时返回 None（调用方回退旧口径，不阻塞任何流程）。
+    since 传 datetime 或 ISO 字符串；缺省=今天 0 点。
+    """
+    if not SETTINGS.get('pgq_enabled', True):
+        return None
+    global _PGQ_CACHE
+    _key = str(since or 'today')
+    _hit = _PGQ_CACHE.get(_key)
+    if _hit and time.time() - _hit[0] < 60:
+        return _hit[1]
+    base = str(SETTINGS.get('pgq_url') or 'http://pgq:8630').rstrip('/')
+    try:
+        if hasattr(since, 'isoformat'):
+            q = 'since=' + urllib.parse.quote(since.isoformat())
+        elif since:
+            q = 'since=' + urllib.parse.quote(str(since))
+        else:
+            q = ''
+        url = base + '/stats' + (('?' + q) if q else '')
+        with urllib.request.urlopen(url, timeout=8) as r:
+            d = json.loads(r.read().decode('utf-8'))
+        if isinstance(d, dict) and 'error' not in d:
+            _PGQ_CACHE[_key] = (time.time(), d)
+            return d
+        return None
+    except Exception as e:
+        print('[pgq] 统计侧车不可用：%s' % e, flush=True)
+        return None
+
+
 def api_get(path: str, retry: bool = True):
     """带会话的 GET；401 重登一次。返回 (status, dict)。"""
+    # 2026-12-03：OSM（Go 版）的 /api/p115/records 默认 include_stats/include_reasons=true，
+    # 每次都跑 44 万行统计（实测 1.5s vs 0.8s，每 15 秒一轮）。em 只用 total/record_total 与行字段，
+    # 不需要统计聚合，这里统一补 false（旧 Python 补丁 p115_api_patch 做的就是这件事，Go 版无法打补丁，改在调用侧）。
+    if path.startswith('/api/p115/records') and 'include_stats=' not in path:
+        path += ('&' if '?' in path else '?') + 'include_stats=false&include_reasons=false'
     if not _cookie['value']:
         with _sess_lock:
             if not _cookie['value']:
@@ -5682,13 +5757,13 @@ def collect_active_queue(today_prefix: str):
                     stop = True
                     break
                 media = it.get('item_count') or 0
+                _m3, _ok3, _bad3, _cnt3 = _run_counts(it)
                 tasks.append({'id': it.get('id'), 'status': st,
                               'kind': kind_of(it), 'title': it.get('display_title') or '',
                               'media': media, 'created_at': it.get('created_at', ''),
                               'started_at': it.get('started_at') or '',
-                              'succeeded': it.get('succeeded_count') or 0,
-                              'failed': it.get('failed_count') or 0,
-                              'active': it.get('active_count') or 0})
+                              'succeeded': _ok3, 'failed': _bad3,
+                              'active': _cnt3 - _ok3 - _bad3 if _cnt3 >= _ok3 + _bad3 else 0})
                 media_total += media
             if stop:
                 break
@@ -5738,12 +5813,13 @@ def _today_done_loop() -> None:
                                 _page_max = fin
                         if fin < today_prefix:
                             continue
+                        _m4, _ok4, _bad4, _cnt4 = _run_counts(it)
                         fresh.append({'id': it.get('id'), 'status': st, 'kind': kind_of(it),
                                       'wf': it.get('workflow_type') or '',
                                       'title': it.get('display_title') or '',
                                       'media': it.get('item_count') or 0,
-                                      'ok_media': it.get('succeeded_count') or 0,
-                                      'bad_media': it.get('failed_count') or 0,
+                                      'ok_media': _ok4,
+                                      'bad_media': _bad4,
                                       'err': (it.get('failure_summary') or '')[:60],
                                       'stage': (it.get('failure_stage_title') or '')[:12],
                                       'finished_at': fin})
@@ -5809,12 +5885,13 @@ def collect_today_done(today_prefix: str):
                         _page_max = fin
                 if fin < today_prefix:
                     continue
+                _m5, _ok5, _bad5, _cnt5 = _run_counts(it)
                 out.append({'id': it.get('id'), 'status': st, 'kind': kind_of(it),
                             'wf': it.get('workflow_type') or '',
                             'title': it.get('display_title') or '',
                             'media': it.get('item_count') or 0,
-                            'ok_media': it.get('succeeded_count') or 0,
-                            'bad_media': it.get('failed_count') or 0,
+                            'ok_media': _ok5,
+                            'bad_media': _bad5,
                             'err': (it.get('failure_summary') or '')[:60],
                             'stage': (it.get('failure_stage_title') or '')[:12],
                             'finished_at': fin})
@@ -6394,24 +6471,10 @@ def _patch_do(push: str = 'none') -> dict:
 
 
 def _patch_job_start(push: str = 'none') -> bool:
-    """开一个后台自检任务。已有任务在跑就返回 False（去重，避免连点）。"""
-    with _patch_job_lock:
-        if _patch_job['running']:
-            return False
-        _patch_job['running'] = True
-        _patch_job['started'] = time.time()
+    """开一个后台自检任务。已有任务在跑就返回 False（去重，避免连点）。
 
-    def work():
-        try:
-            _patch_do(push)
-        except Exception as e:                  # noqa: BLE001 —— 后台线程必须兜住
-            with _patch_job_lock:
-                _patch_job['running'] = False
-                _patch_job['ts'] = time.time()
-                _patch_job['err'] = '%s: %s' % (type(e).__name__, str(e)[:120])
-
-    threading.Thread(target=work, daemon=True).start()
-    return True
+    2026-12-03：OSM(Go) 版无 Python 补丁体系，自检永久停用，直接返回 False。"""
+    return False
 
 
 def _patch_job_state() -> dict:
@@ -6428,15 +6491,10 @@ def _patch_job_state() -> dict:
 
 
 def _patch_loop() -> None:
-    """每 _PATCH_INTERVAL 跑一次自检（失败集合变化才推送）。v1.3.34 起默认 1h（原 6h 太滞后）。"""
-    time.sleep(300)                          # 启动 5 分钟后再跑，别和首轮采集抢
-    while True:
-        try:
-            _patch_job_start('dedup')
-        except Exception as e:
-            print('%s [patch] 自检线程异常：%s %s'
-                  % (_now().strftime('%H:%M:%S'), type(e).__name__, e), flush=True)
-        time.sleep(_PATCH_INTERVAL)
+    """2026-12-03 停用：ETKN 已迁到 OSM（Go 单二进制），20 条 Python 补丁与 43 项自检全部失效。
+    这里直接退出，避免每小时推一次「补丁自检未通过」的假告警。"""
+    print('%s [patch] 补丁自检已停用（OSM/Go 版无 Python 补丁体系）' % _now().strftime('%H:%M:%S'), flush=True)
+    return
 
 
 def _noproxy_hit(host: str, patterns) -> bool:
@@ -7026,10 +7084,17 @@ def poll_once():
         if _ur_today is None or _ur_today < _p_urtd * 0.5:
             _ur_today = _p_urtd
     _p_bad = _dayweek_cache.get('bad_tasks') or 0
+    # v3.24.1：今日未识别改读侧车（扣掉「已入库同 SHA1」重复与「洗版跳过」两类假未识别）
+    _pgt = _pgq_stats(None)
+    if _pgt and _pgt.get('unrecognized') is not None:
+        _ur_today = int(_pgt.get('unrecognized_real') or 0)
+    _today_split = {'new': (_pgt or {}).get('new'), 'rewrite': (_pgt or {}).get('rewrite'),
+                    'success': (_pgt or {}).get('success')} if _pgt else None
     snap['records'] = {'success': _dayweek_cache['day'] if (_dw_ok and _dw_fresh) else None,
                        'unrecognized': _ur_total,          # 累计新增未识别（历史高水位，跨日保留）
                        'unrecognized_live': _ur_live,      # 当前未识别（实时真值，未过持久化保护）
                        'unrecognized_today': _ur_today,
+                       'today_split': _today_split,      # 今日入库构成（新增/洗版替换），侧车口径
                        'total': _dayweek_cache['day'] if (_dw_ok and _dw_fresh) else None}
     snap['week'] = {'media': _dayweek_cache['week'] if _dw_fresh else None}
     snap['failed_today'] = [
@@ -8192,8 +8257,11 @@ class Handler(BaseHTTPRequestHandler):
             d['started'] = started        # False = 已有任务在跑（连点去重）
             return self._send(200, json.dumps(d, ensure_ascii=False).encode())
         if p == '/api/patch-check':
-            # v2.9.22 面板按钮：开一个后台自检并推卡片，立刻返回（面板走 CDN，不能同步等 SSH）
-            started = _patch_job_start('always')
+            # 2026-12-03：ETKN 已迁到 OSM（Go 重写），20 条 Python 补丁与 43 项自检全部失效，
+            # 这里直接拒绝，避免面板按钮把 obsoleted 的检查/修复跑到现网容器上。
+            return self._send(409, json.dumps({'ok': False, 'obsolete': True,
+                'msg': 'ETKN 已升级为 OSM（Go 版），Python 补丁体系停用，自检不再适用'},
+                ensure_ascii=False).encode())
             d = _patch_job_state()
             d['started'] = started
             return self._send(200, json.dumps(d, ensure_ascii=False).encode())
