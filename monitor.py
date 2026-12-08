@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.24.4 —— ETKN 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.1 —— OSM 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
-  ETKN_BASE_URL     ETKN 地址        默认 http://127.0.0.1:8097
+  ETKN_BASE_URL     OSM 地址        默认 http://127.0.0.1:8097
   ETKN_USERNAME     登录用户名        默认空（部署者自填）
   ETKN_PASSWORD     登录密码          必填（部署者自填，不落盘）
-  ETKN_PUBLIC_URL   ETKN 外网入口     默认同 ETKN_BASE_URL（卡片「打开ETKN」按钮）
-  ETKN_SITE_URL     ETKN 站点根地址   默认空（面板「打开 ETKN 原站」按钮，空则提示未配置）
+  ETKN_PUBLIC_URL   OSM 外网入口     默认同 ETKN_BASE_URL（卡片「打开OSM」按钮）
+  ETKN_SITE_URL     OSM 站点根地址   默认空（面板「打开 OSM 原站」按钮，空则提示未配置）
   MONITOR_LAN_HOST  面板内网地址      默认空（回落 127.0.0.1:<MONITOR_PORT>）
   ETKN_ETA_WINDOW   分钟              ETA 滚动窗口，默认 10
   POLL_INTERVAL     秒                慢速全量轮询间隔，默认 120
@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import ssl
 import struct
@@ -47,7 +48,15 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
-BASE = os.environ.get('ETKN_BASE_URL', 'http://127.0.0.1:8097').rstrip('/')
+def _env(name, default=''):
+    """读环境变量：优先 OSM_*，回退旧 ETKN_*（改名兼容）。"""
+    v = os.environ.get('OSM_' + name)
+    if v is None or v == '':
+        v = os.environ.get('ETKN_' + name, default)
+    return v
+
+
+BASE = _env('BASE_URL', 'http://127.0.0.1:8097').rstrip('/')
 # 谁打开过面板，就用谁的地址当「面板地址」（内存态，不落盘）。
 # 为什么不靠容器自探：面板跑在 Docker 里时，socket 探到的只能是网桥地址（形如 172.x.x.x），
 # 对用户手机完全不可达 —— 探了等于没探。而从请求的 Host 头学到的，才是用户真正在用的地址。
@@ -96,22 +105,22 @@ def _detect_lan_host() -> str:
 
 
 LAN_HOST = os.environ.get('MONITOR_LAN_HOST', '').strip()
-ETKN_PUBLIC_URL = os.environ.get('ETKN_PUBLIC_URL', BASE).rstrip('/')   # 卡片「打开ETKN」按钮（ETKN 主程序外网入口）
-ETKN_SITE_URL = os.environ.get('ETKN_SITE_URL', '').rstrip('/')         # 面板「打开 ETKN 原站」按钮（空=提示未配置）
-# 1.4.3 起 ETKN 前端搬到 /web/（hash 路由），根路径只剩 302。/task-center 在新前端已不存在，
+ETKN_PUBLIC_URL = (_env('PUBLIC_URL') or BASE).rstrip('/')   # 卡片「打开OSM」按钮（OSM 主程序外网入口）
+ETKN_SITE_URL = _env('SITE_URL').rstrip('/')         # 面板「打开 OSM 原站」按钮（空=提示未配置）
+# 1.4.3 起 OSM 前端搬到 /web/（hash 路由），根路径只剩 302。/task-center 在新前端已不存在，
 # 面板按钮改为打开 web 客户端的库列表。可用 ETKN_WEB_URL 整体覆盖（含 #/ 尾巴）。
-ETKN_WEB_URL = os.environ.get('ETKN_WEB_URL', '').strip()
+ETKN_WEB_URL = _env('WEB_URL').strip()
 if not ETKN_WEB_URL and ETKN_SITE_URL:
     ETKN_WEB_URL = ETKN_SITE_URL + '/web/#/'
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.24.4'
+VERSION = 'v3.27.0'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
-USERNAME = os.environ.get('ETKN_USERNAME', '')
-PASSWORD = os.environ.get('ETKN_PASSWORD', '')
-ETA_WINDOW_MIN = float(os.environ.get('ETKN_ETA_WINDOW', '10'))
+USERNAME = _env('USERNAME')
+PASSWORD = _env('PASSWORD')
+ETA_WINDOW_MIN = float(_env('ETA_WINDOW', '10'))
 POLL_INTERVAL = float(os.environ.get('POLL_INTERVAL', '120'))   # 慢速全量轮询
 FAST_INTERVAL = float(os.environ.get('FAST_INTERVAL', '2'))     # 快速活跃队列轮询
 TZ = timezone(timedelta(hours=8))          # 展示时区固定北京
@@ -125,7 +134,7 @@ SPEEDTEST_VIA_NOTE: dict = {}               # （v2.8.7 退役）面板口径备
 def _norm_speed_targets(raw) -> list:
     """清洗用户配置的测速目标列表：{host:域名或URL, note:可选备注, proxy:可选代理}。
     host 支持裸域名或 http(s) URL（剥协议取域名）；备注≤20 字；proxy 仅接受 host:port；
-    host 重复去重；最多 20 项（v2.9.2.9 从 12 提到 20——ETKN 真实依赖已不止 12 个，
+    host 重复去重；最多 20 项（v2.9.2.9 从 12 提到 20——OSM 真实依赖已不止 12 个，
     旧上限会让第 13 项起**静默消失**）。非法项剔除（不静默整表拒存）。"""
     out, seen = [], set()
     if not isinstance(raw, list):
@@ -148,14 +157,15 @@ def _norm_speed_targets(raw) -> list:
         seen.add(h)
         note = str(it.get('note') or '').strip()[:20]
         px = str(it.get('proxy') or '').strip()
-        # v2.9.2.8：放行哨兵 "etkn" = 按 ETKN 当前口径试算（给「要不要在 ETKN 里切换」
-        # 做同口径对比用；代理地址仍从 ETKN 动态取样，不在 em 侧硬编码）；其余仍只收 host:port
-        if px.lower() == 'etkn':
-            px = 'etkn'
+        # v2.9.2.8：放行哨兵 "osm" = 按 OSM 当前口径试算（给「要不要在 OSM 里切换」
+        # 做同口径对比用；代理地址仍从 OSM 动态取样，不在 em 侧硬编码）；其余仍只收 host:port
+        # 兼容旧值 "etkn"（改名前的设置文件），统一归一为 "osm"。
+        if px.lower() in ('osm', 'etkn'):
+            px = 'osm'
         elif px and not re.fullmatch(r'[A-Za-z0-9._-]+:\d{1,5}', px):
             px = ''
         # v3.18.22：目标可指定「真实请求路径」与「探针类型」。
-        # 只测 GET / 只能证明「域名能握手」，证不了 ETKN 那条业务路真的通 ——
+        # 只测 GET / 只能证明「域名能握手」，证不了 OSM 那条业务路真的通 ——
         # 共享中心根路径本来就 404，业务走的是 /api/v1/control/ws 的 WebSocket 升级。
         pth = str(it.get('path') or '').strip() or '/'
         if not pth.startswith('/'):
@@ -201,7 +211,7 @@ SETTINGS_DEFAULTS = {
     'stall_grace_enabled': True,   # 大文件宽限开关（运行>1小时阈值放宽到 30 分钟）
     # ---- v3.18.7 整理任务空转检测（重跑轮次判据）----
     # 为什么另立判据：静止判据看的是「日志尾时间是否推进」，而 staging 批次若清不空
-    # （被拒文件读源失败、移不进未识别），ETKN 会每 ~13 分钟重跑一轮 prepare→execute，
+    # （被拒文件读源失败、移不进未识别），OSM 会每 ~13 分钟重跑一轮 prepare→execute，
     # 日志一直在刷 → 静止判据永远判「有推进」→ 告警永不触发（8 号实锤 17 小时 42 轮）。
     'alert_loop_enabled': True,    # 空转告警开关（默认开）
     'loop_prepare_max': 5,         # 累计重跑轮次上限（超过=判定空转）
@@ -215,7 +225,7 @@ SETTINGS_DEFAULTS = {
     # ---- v2.7 自动喂料（清空后源目录→待整理目录自动分批转移） ----
     'feed_enabled': False,         # 自动喂料开关（默认关）
     'feed_src_dir': '/115/自动整理入库',                                   # 源目录（CD2 WebDAV 路径）
-    'feed_dst_dir': '/115/媒体库-ETKN/待整理目录',                         # 目标目录（CD2 WebDAV 路径）
+    'feed_dst_dir': '/115/媒体库-OSM/待整理目录',                         # 目标目录（CD2 WebDAV 路径）
     'feed_batch_limit': 500,       # 每批上限（文件夹+散文件合计；一个剧夹=1 项，整夹转移）
     # ---- v3.18.27 定时转移（独立功能：与上面喂料完全解耦，自己的源/目标/批量/间隔/开关） ----
     # 喂料＝事件驱动（整理清空后把「自动整理入库」推到待整理目录），走 feed_*；
@@ -226,11 +236,11 @@ SETTINGS_DEFAULTS = {
     'xfer_batch_limit': 10,        # 每次转移数量（文件夹+散文件合计，独立于 feed_batch_limit）
     'xfer_interval_min': 30,       # 转移间隔（分钟，独立于喂料）
     'xfer_settle_seconds': 60,     # 静置保护：最近 N 秒仍在变动的条目本轮跳过（0=不保护）
-    # ---- v3.22.0 音乐定时转移（独立一组：源→ETKN 待整理目录，搬完自动触发「音乐整理」） ----
+    # ---- v3.22.0 音乐定时转移（独立一组：源→OSM 待整理目录，搬完自动触发「音乐整理」） ----
     # 与 xfer_*（视频定时转移）互不共用参数；视频走「整理网盘文件」，音乐只能走「音乐整理」。
     'mxfer_enabled': False,        # 音乐转移开关（默认关）
     'mxfer_src_dir': '',           # 音乐源目录（CD2 WebDAV 路径，如 /115/待整理音乐）
-    'mxfer_dst_dir': '',           # 音乐目标目录（必须是 ETKN 的 115 待整理目录）
+    'mxfer_dst_dir': '',           # 音乐目标目录（必须是 OSM 的 115 待整理目录）
     'mxfer_batch_limit': 10,       # 每批转移数量（文件夹+散文件合计）
     'mxfer_mode': 'follow',
     'junk_sweep_enabled': True,     # v3.23.2 待整理目录封面图残留自动清理
@@ -244,7 +254,7 @@ SETTINGS_DEFAULTS = {
     'mxfer_interval_min': 10,      # 间隔（分钟）：interval 模式的节奏，follow 模式下作兜底
     'mxfer_settle_seconds': 60,    # 静置保护：最近 N 秒仍在变动的条目本轮跳过
     'mxfer_organize_delay': 20,    # 搬完后等 N 秒再触发音乐整理（等 115 移动异步落盘）
-    'mxfer_queue_max': 5,          # ETKN 音乐整理队列超过 N 个时先不再搬（防边扫边搬）
+    'mxfer_queue_max': 5,          # OSM 音乐整理队列超过 N 个时先不再搬（防边扫边搬）
     'mxfer_audio_only': True,      # 只搬含音频的文件夹（防视频剧集混进音乐源）
     'mxfer_auto_organize': True,   # 搬完立即触发「音乐整理」
     # ---- v3.19.0 qB 队列轮换（内置线程，替代 Hermes 定时任务；零 token） ----
@@ -254,6 +264,17 @@ SETTINGS_DEFAULTS = {
     'qb_pass': '',                 # qB 密码（设置页留空=不修改）
     'qb_slots': 10,                # 同时下载槽位（写入 qB 的 max_active_downloads）
     'qb_interval_min': 5,          # 轮换间隔（分钟）
+    # ---- v3.25.0 qB 完成种子「巡逻转移」（内置线程：本地 → 115 待整理 → 整理入库 → 删种删文件） ----
+    'patrol_enabled': False,        # 定时巡逻开关（手动按钮不受此开关限制）
+    'patrol_interval_min': 15,      # 巡逻间隔（分钟，0=不做定时）
+    'patrol_src_root': '/media3/qb',            # 容器内 qB 下载根（本地种子 content_path 必须落在这下面）
+    'patrol_mount_root': '/cloud115',           # 容器内 115 根挂载点（CD2 FUSE）
+    'patrol_stage_dir': '/媒体库-OSM/待整理目录',  # 115 路径：整理入口
+    'patrol_tmp_dir': '/OSM临时目录',            # 115 路径：中转（拷完再服务端移入整理入口，防扫半截）
+    'patrol_min_size_mb': 100,      # 小于该体积不搬（样片/字幕包）
+    'patrol_batch_limit': 2,        # 每轮最多搬几个（大文件很慢）
+    'patrol_tag': 'osm',            # 只处理带该标签的种子（留空=不限）
+    'patrol_del_after_ingest': True, # 115 侧文件被整理挪走后，删种 + 删本地文件
     # ---- v3.20.0 链路监控 + 带宽档位 A/B（RN / 103 等 VPS） ----
     'vps_enabled': False,          # 总开关（默认关，配好目标再开）
     'vps_targets': [],             # [{name,kind,host,port,user,auth,key,password,service,config,options}]
@@ -269,7 +290,7 @@ SETTINGS_DEFAULTS = {
     # MoviePilot 等工具「先建目录再写文件」，写入中途整夹 MOVE 会把它写崩。
     'feed_settle_seconds': 300,
     # ---- v3.18.18 待整理目录守卫（外部工具直接投递时自动触发整理） ----
-    # 背景：ETKN 的整理是任务制，没有守护进程监听待整理目录；MoviePilot 等工具直接往里丢
+    # 背景：OSM 的整理是任务制，没有守护进程监听待整理目录；MoviePilot 等工具直接往里丢
     # 文件时没人触发 organize-p115，文件会一直待着（2026-10-22 用户实证）。
     'dst_guard_enabled': True,     # 待整理目录有东西且无人触发时，自动触发一次整理
     # ---- v2.8 喂料通道：CloudDrive2 WebDAV（不碰 fuse，凭据存设置不硬编码） ----
@@ -457,11 +478,11 @@ def settings_load():
             SETTINGS[_k] = ''
     for k in ('push_enabled', 'alert_500_enabled', 'alert_speed_enabled', 'alert_backlog_enabled',
               'alert_stall_enabled', 'stall_grace_enabled', 'alert_finish_enabled',
-              'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'qb_enabled',
+              'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'dst_guard_enabled', 'qb_enabled',
               'mxfer_enabled', 'mxfer_audio_only', 'mxfer_auto_organize',
               'auto_restart_enabled', 'hosts_enabled',
               'vps_enabled', 'vps_abtest_enabled', 'vps_apply_enabled',
-              'relay_enabled'):          # v2.9.20 / v3.22.0 音乐转移
+              'relay_enabled', 'patrol_enabled', 'patrol_del_after_ingest'):          # v2.9.20 / v3.22.0 音乐转移 / v3.25.0 巡逻转移
         SETTINGS[k] = bool(SETTINGS[k])
     for k in ('interval_500_min', 'interval_speed_min', 'count_500_threshold',
               'backlog_threshold', 'speed_threshold_ms',
@@ -471,6 +492,7 @@ def settings_load():
               'mxfer_batch_limit', 'mxfer_interval_min', 'mxfer_settle_seconds',
               'mxfer_trigger_delay', 'mxfer_organize_delay', 'mxfer_queue_max',
               'qb_slots', 'qb_interval_min',
+              'patrol_interval_min', 'patrol_min_size_mb', 'patrol_batch_limit',
               'vps_poll_min', 'vps_test_mb', 'vps_test_conc',
               'relay_min_quota'):        # v2.9.20
         try:
@@ -574,7 +596,7 @@ _alm = {'t500_fired': False, 't500_day': '', 'speed_fired': {}, 'backlog_fired':
 def _alert_text(kind_line: str, detail_lines: list, icon: str = '⚠️') -> str:
     """v2.8.7：图标参数化（默认 ⚠️ 兼容旧调用；成功通知传 ✅/ℹ️）。
     v2.8.7⑥：正文「时间」行删除——卡片底部 note 已有统一「推送时间」，正文再报一次重复。"""
-    return (icon + ' ETKN 告警 · ' + kind_line + '\n' + '\n'.join(detail_lines))
+    return (icon + ' OSM 告警 · ' + kind_line + '\n' + '\n'.join(detail_lines))
 
 
 def _alert_push(kind: str, kind_line: str, detail_lines: list, buttons: list = None,
@@ -1063,7 +1085,7 @@ def push_both(text: str, buttons: list = None, title: str = '', tcolor: str = 'b
 # 下面每个名字都按 ≤16 字节设计，改名字前先 `len(name.encode('utf-8'))` 数一遍。
 # v2.9.8：去掉原第一项「📊看面板」（view）——它和告警消息底部的 markdown 链接重复，
 #         且为它维护「面板公网地址」设置不值当；腾出的位置给「任务中心」。
-# v2.9.10：「任务中心」二级改成 ETKN 工具箱的 5 个分类（正好用满二级上限 5 个）。
+# v2.9.10：「任务中心」二级改成 OSM 工具箱的 5 个分类（正好用满二级上限 5 个）。
 #         点分类 → 服务端推一条图文消息（news）展开该类的子任务（企微菜单只有两级，
 #         「分类里再展开子任务」菜单本身做不到，只能靠消息展开）。
 # v2.9.15 菜单重排（用户要求）：
@@ -1455,15 +1477,15 @@ def wecom_menu_apply():
     return _menu_record(False, '%s %s' % (d.get('errcode'), d.get('errmsg')))
 
 
-# ---------- v2.9.10 ETKN 原生任务（面板「任务中心」+ 企微菜单「任务中心」同源） ----------
-# 白名单而非透传：/api/run-task/<key> 与 /run-task/<key> 都会原样转发到 ETKN，
+# ---------- v2.9.10 OSM 原生任务（面板「任务中心」+ 企微菜单「任务中心」同源） ----------
+# 白名单而非透传：/api/run-task/<key> 与 /run-task/<key> 都会原样转发到 OSM，
 # 不做白名单等于给面板开了个「任意任务代理」，别人拿到面板地址就能触发删除类任务。
 #
-# v2.9.10：按 ETKN 任务中心「工具箱」的 5 个分类组织（categories 接口返回 4 个 label，
+# v2.9.10：按 OSM 任务中心「工具箱」的 5 个分类组织（categories 接口返回 4 个 label，
 # 但 items 里实际有第 5 个 account，以 items 为准）。每类只收**业务主链路 + 非破坏性**任务：
 #   · 排除破坏性：delete-115-shares（删除分享入库）、execute-duplicate-media（执行去重）、
 #     apply-auto-tags（自动打标）、manually-correct-organize-records（手动重组记录）等；
-#   · 排除未实现：ETKN 里 implementation_status=planned 的一律不收。
+#   · 排除未实现：OSM 里 implementation_status=planned 的一律不收。
 # 每类条数 ≤8：企微图文消息（news）单条最多 8 篇，多了塞不下。
 TASK_CATALOG = [
     {'key': 'media', 'label': '媒体维护', 'icon': '🎬', 'tasks': [
@@ -1509,11 +1531,11 @@ ETKN_TASK_WHITELIST = {t[0]: t[1] for c in TASK_CATALOG for t in c['tasks']}
 _WECOM_CAT_KEYS = {'CAT_%s' % c['key'].upper(): c for c in TASK_CATALOG}
 
 
-# ---------- v2.9.30 任务目录「EM 启动时跟随 ETKN」（明确不做定时跟随） ----------
-# 上面的 TASK_CATALOG 是 v2.9.10 人工挑的白名单，ETKN 作者改任务后 em 不会跟。v2.9.30：
-# EM **每次启动时**拉一次 ETKN /api/task-center/catalog，自动重建目录；面板「任务中心」、
+# ---------- v2.9.30 任务目录「EM 启动时跟随 OSM」（明确不做定时跟随） ----------
+# 上面的 TASK_CATALOG 是 v2.9.10 人工挑的白名单，OSM 作者改任务后 em 不会跟。v2.9.30：
+# EM **每次启动时**拉一次 OSM /api/task-center/catalog，自动重建目录；面板「任务中心」、
 # 企微菜单「任务中心」、/api/task-catalog 三处都读同一个 TASK_CATALOG，因此一次刷新三处同步。
-# 不做定时跟随（按用户要求）；拉不到 ETKN 用上次落盘缓存，再不行才用上面的静态兜底。
+# 不做定时跟随（按用户要求）；拉不到 OSM 用上次落盘缓存，再不行才用上面的静态兜底。
 # 白名单安全策略**保留**：只收「就绪(ready) + 非破坏性 + 免参数可一键触发」的任务。
 TASK_CATALOG_SOURCE = {'from': 'static', 'ts': '', 'reason': '尚未刷新'}
 # 破坏性任务：删数据/改配置，绝不放进面板与企微菜单（点一下就执行，不可回退）
@@ -1526,13 +1548,13 @@ _NEEDS_PARAM_TASK_KEYS = {'refresh-one-virtual-library', 'maintain-virtual-libra
                           'create-logical-season-share'}
 _TASK_ICON_BY_CAT = {'media': '🎬', 'organize': '📁', 'subscription': '📺',
                      'library': '📚', 'account': '🔑'}
-# ETKN 的 categories 接口只声明 4 类，account 类没给 label，这里兜底中文名
+# OSM 的 categories 接口只声明 4 类，account 类没给 label，这里兜底中文名
 _TASK_LABEL_FALLBACK = {'account': '账号与系统'}
 # 企微菜单二级按钮只有 16 字节，动态分类名太长会被截成「115 与整」这种；已知分类给短名，
-# 未知分类（ETKN 将来新增）退回「图标+label 截断」，仍然跟着变。
+# 未知分类（OSM 将来新增）退回「图标+label 截断」，仍然跟着变。
 _CAT_MENU_SHORT = {'media': '🎬媒体维护', 'organize': '📁115整理', 'subscription': '📺订阅追剧',
                    'library': '📚媒体库', 'account': '🔑账号系统'}
-# 我方静态短描述（更贴面板口径）；ETKN 没有的 key 用它的 description 压成一行
+# 我方静态短描述（更贴面板口径）；OSM 没有的 key 用它的 description 压成一行
 _TASK_DESC_STATIC = {t[0]: t[2] for c in TASK_CATALOG for t in c['tasks']}
 # 每类只放 8 项（企微图文单条上限），但**原先 v2.9.10 人工挑的那批必须优先保住**——
 # 否则自动跟随会把「清理临时目录」这类用户已在用的任务挤出去。这就是那份优先级。
@@ -1568,7 +1590,7 @@ def _task_catalog_cache_load() -> list:
         cats = d.get('categories') if isinstance(d, dict) else None
         if isinstance(cats, list) and cats:
             TASK_CATALOG_SOURCE.update({'from': 'cache', 'ts': d.get('ts') or '',
-                                        'reason': 'ETKN 不可达，沿用上次缓存'})
+                                        'reason': 'OSM 不可达，沿用上次缓存'})
             return cats
     except Exception:
         pass
@@ -1576,7 +1598,7 @@ def _task_catalog_cache_load() -> list:
 
 
 def _task_catalog_from_etkn() -> list:
-    """拉 ETKN 目录，按安全策略转成 em 的 TASK_CATALOG 结构；失败返回 []。"""
+    """拉 OSM 目录，按安全策略转成 em 的 TASK_CATALOG 结构；失败返回 []。"""
     if not _cookie['value']:
         with _sess_lock:
             if not _cookie['value']:
@@ -1604,7 +1626,7 @@ def _task_catalog_from_etkn() -> list:
     out = []
     for ck in order:
         # v2.9.31：面板不再受「企微图文单条 8 篇」约束（微信侧改成分批续发），上限放宽到 40。
-        # 原 v2.9.10 已收录的排在前面（保底不丢），ETKN 新增的排后面。
+        # 原 v2.9.10 已收录的排在前面（保底不丢），OSM 新增的排后面。
         _kept = [t for t in buckets[ck] if t[0] not in _NEEDS_PARAM_TASK_KEYS]
         tasks = ([t for t in _kept if t[0] in _STATIC_PRIORITY]
                  + [t for t in _kept if t[0] not in _STATIC_PRIORITY])[:40]
@@ -1616,7 +1638,7 @@ def _task_catalog_from_etkn() -> list:
 
 
 def refresh_task_catalog_cache(force: bool = False) -> bool:
-    """EM 启动时对齐 ETKN 任务目录（也可被 /api/task-catalog-refresh 手动触发）。"""
+    """EM 启动时对齐 OSM 任务目录（也可被 /api/task-catalog-refresh 手动触发）。"""
     global TASK_CATALOG, ETKN_TASK_WHITELIST, _WECOM_CAT_KEYS
     new = []
     try:
@@ -1627,7 +1649,7 @@ def refresh_task_catalog_cache(force: bool = False) -> bool:
         TASK_CATALOG = new
         TASK_CATALOG_SOURCE.update({'from': 'etkn',
                                     'ts': _now().isoformat(timespec='seconds'),
-                                    'reason': '已对齐 ETKN 实时目录'})
+                                    'reason': '已对齐 OSM 实时目录'})
         _task_catalog_cache_write(new)
         ok = True
     else:
@@ -1715,7 +1737,7 @@ def _run_task_url(task_key: str) -> str:
 
 
 def etkn_run_task(task_key: str):
-    """触发 ETKN 原生任务（toolbox 型，走服务端默认参数）。返回 (ok, msg, status, body)。
+    """触发 OSM 原生任务（toolbox 型，走服务端默认参数）。返回 (ok, msg, status, body)。
 
     v2.9.8 实测契约（NAS 上真跑过）：
       POST /api/task-center/tasks/<key>/runs  body {"parameters":{}}
@@ -1731,7 +1753,7 @@ def etkn_run_task(task_key: str):
     det = ''
     if isinstance(b, dict):
         det = str(b.get('detail') or b.get('error') or '')[:120]
-    return False, 'ETKN 返回 %s %s' % (s, det), s, b
+    return False, 'OSM 返回 %s %s' % (s, det), s, b
 
 
 # ---------- 回调消息处理 ----------
@@ -1747,7 +1769,7 @@ def _wecom_status_text() -> str:
     by = act.get('by_kind') or {}
     _d = dw.get('day') if dw.get('day') is not None else '-'
     _w = dw.get('week') if dw.get('week') is not None else '-'
-    lines = ['📈 ETKN 状态 %s' % (_state.get('fast_ts') or snap.get('ts') or '-'),
+    lines = ['📈 OSM 状态 %s' % (_state.get('fast_ts') or snap.get('ts') or '-'),
              '今日完成 %s 媒体 ｜ 本周完成 %s 媒体' % (_d, _w),
              '未识别累计 %s ｜ 今日新增 %s' % (rec.get('unrecognized', '-'),
                                          rec.get('unrecognized_today', '-')),
@@ -1760,7 +1782,7 @@ def _wecom_status_text() -> str:
     return '\n'.join(lines)
 
 
-_WECOM_HELP = ('🤖 ETKN 机器人\n'
+_WECOM_HELP = ('🤖 OSM 机器人\n'
                '直接回复关键词即可：\n'
                '· 状态 — 今日/本周完成 + 队列\n'
                '· 体检 — 一键体检（hosts + 500 + 队列）\n'
@@ -1831,7 +1853,7 @@ def _wecom_run_action(key: str):
                     pass
                 wecom_push('✅ 已触发整理下一批（run %s）。' % b['workflow_run_id'])
             else:
-                wecom_push('⚠️ 触发整理失败：ETKN 返回 %s %s' % (s, str(b)[:120]))
+                wecom_push('⚠️ 触发整理失败：OSM 返回 %s %s' % (s, str(b)[:120]))
         elif key in _WECOM_CAT_KEYS:
             # v2.9.10 任务中心：点分类 → 推图文消息，每条 = 该分类下一个子任务（点选即到确认页）。
             # v2.9.31：一条 news 最多 8 篇 → 超过就**分成多条消息续发**，所以面板/目录里
@@ -1858,7 +1880,7 @@ def _wecom_run_action(key: str):
             lines = ['🗂 清空共享登记积压',
                      '· 找到排队 %d 条，已取消 %d 条' % (r['found'], r['cancelled'])]
             if r['failed']:
-                lines.append('· 失败 %d 条（可在 ETKN 任务中心手动处理）' % len(r['failed']))
+                lines.append('· 失败 %d 条（可在 OSM 任务中心手动处理）' % len(r['failed']))
             if not r['found']:
                 lines.append('· 当前没有排队的共享登记任务，无需清理')
             wecom_push('\n'.join(lines))
@@ -2318,8 +2340,8 @@ def _dst_guard_trigger() -> bool:
 def _dst_guard_once() -> str:
     """v3.18.18：待整理目录守卫——外部工具直接投递时自动触发整理。
 
-    背景：ETKN 的整理是「任务制」，没有守护进程监听待整理目录。MoviePilot 等工具把文件
-    直接丢进 /115/媒体库-ETKN/待整理目录时，没有任何东西触发 organize-p115，文件会一直
+    背景：OSM 的整理是「任务制」，没有守护进程监听待整理目录。MoviePilot 等工具把文件
+    直接丢进 /115/媒体库-OSM/待整理目录时，没有任何东西触发 organize-p115，文件会一直
     待着不动（2026-10-22 用户实证：手动触发后才开始整理）。
 
     每轮（跟随喂料兜底轮询，150s）检查：
@@ -2331,6 +2353,8 @@ def _dst_guard_once() -> str:
     dst = (SETTINGS.get('feed_dst_dir') or '').rstrip('/')
     if not dst:
         return 'skip'
+    if _stall_hold_min() > 0:                 # v3.25：刚被自动取消，冷却期内不再重派
+        return 'hold'
     fast = _state.get('fast') or {}
     if not fast:
         return 'skip'                      # 快轮询还没出第一轮
@@ -2352,7 +2376,7 @@ def _dst_guard_once() -> str:
         return 'empty'
     now = time.time()
     # v3.22.5：待整理目录里有专辑时，视频整理绝不能跑（会把音频丢进未识别目录再删空根），
-    # 交给音乐整理消化；判据用 ETKN 自己的扫描结果，不靠 em 猜目录结构。
+    # 交给音乐整理消化；判据用 OSM 自己的扫描结果，不靠 em 猜目录结构。
     probe = _mxfer_probe_music()
     if probe['queued'] or probe['existing']:
         if now - _dst_guard.get('last_music', 0.0) >= 120:
@@ -2558,7 +2582,7 @@ def _watch_shell_run(rid: int, source: str) -> None:
                     # #31278 running 中即报「成功未派生」=文案失实）；且壳仍在 running
                     # 时不算空转（还没扫完），只有 succeeded 后满 180 秒无派生才告警
                     if st == 'succeeded':
-                        # 2026-11-23：秒退（<5s）多半是 ETKN 互斥跳过（上一轮刚跑完），
+                        # 2026-11-23：秒退（<5s）多半是 OSM 互斥跳过（上一轮刚跑完），
                         # 不是 115 配额问题，别刷告警。
                         try:
                             _t1 = _parse_ts(d.get('started_at'))
@@ -2592,10 +2616,14 @@ def _feed_err_partial(picks_dirs: list, picks_files: list, moved_dirs: list,
 def _feed_delayed_trigger(moved_n: int, total_files: int, n_dirs: int = 0, n_files: int = 0) -> None:
     """v2.7.2①：转移成功后延迟触发原生整理；③失败时识别 115 限流给重试指引。
     v2.8.14：成功不再单独推卡（合并进「自动喂料完成」单卡）；n_dirs/n_files 仅留签名兼容。
-    v3.18.10：连接类失败自动重试 3 次（修「ETKN 重启窗口撞车 → Connection reset」）。"""
+    v3.18.10：连接类失败自动重试 3 次（修「OSM 重启窗口撞车 → Connection reset」）。"""
+    if _stall_hold_min() > 0:                 # v3.25：冷却期内不触发整理，避免重派未完成的大目录
+        print('[feed] 整理冷却中（剩 %d 分钟），本批暂不触发，待待整理目录守卫到时再派'
+              % _stall_hold_min(), flush=True)
+        return
     payload = {'parameters': {'trigger': 'telegram', 'task_key': 'organize-p115',
                               'module_key': 'p115_organize', 'handoff_mode': 'independent'}}
-    # v3.18.10：连接类失败（s == -1，如 ETKN 被看门狗重启时的 Connection reset）自动重试，
+    # v3.18.10：连接类失败（s == -1，如 OSM 被看门狗重启时的 Connection reset）自动重试，
     # 最多 3 次、间隔 15s，绕过 ~20s 的重启窗口；限流/HTTP 4xx/5xx 不重试（重试无意义）。
     s, b = None, None
     for _attempt in range(3):
@@ -2757,10 +2785,11 @@ def _feed_run(force: bool = False, quiet_empty: bool = False) -> str:
             return 'fail'
         if not moved_dirs and not moved_files:
             _feed_cache_drop(list(skip_d) + list(skip_f))   # 全是幽灵文件：剔缓存防空转
-            _alert_push('feed_err', '自动喂料转移失败', [
-                f'本批 {total_items} 项全部跳过：源文件在 115 端已不存在（多半是列表缓存残影，'
-                '上一批已转走或源已删除）', '已把这些条目从扫描缓存剔除，下轮不再误报'],
-                buttons=_card_buttons(), tcolor='yellow')
+            # 2026-12-05：幽灵条目（缓存残影）不算故障——降级为蓝色提示，避免每次清缓存都亮黄牌。
+            _alert_push('feed_note', '自动喂料：跳过 %d 个已消失的条目' % total_items, [
+                f'本批 {total_items} 项在 115 端已不存在（多半是列表缓存残影，'
+                '上一批已转走或源已删除）', '已把这些条目从扫描缓存剔除，下轮不再出现，无需处理'],
+                buttons=_card_buttons(), tcolor='blue')
             return 'skip'
         _feed_cache_drop(list(moved_dirs) + list(moved_files) + list(skip_d) + list(skip_f))
         # v2.8.14：喂料合并单卡——转移完成+触发整理合一推送，不再连发两张卡
@@ -2854,7 +2883,7 @@ def _feed_loop() -> None:
 # ============ v3.18.27 定时转移（独立功能：自己的源/目标/批量/间隔/开关） ============
 # 与喂料彻底解耦，四条硬边界：
 #   ① 不读 feed_* 任何键，不共用扫描缓存（直接对目标源做 PROPFIND），不写 _feed_state；
-#   ② 不触发 ETKN 整理（用户要的是单纯搬运），因此没有 feed_trigger_delay 那一段；
+#   ② 不触发 OSM 整理（用户要的是单纯搬运），因此没有 feed_trigger_delay 那一段；
 #   ③ 自己一套开关/间隔，与「自动喂料」互不影响；
 #   ④ 推送总闸关闭时照常搬、只记日志——不因「没通知」而罢工。
 _xfer_state = {'last': 0.0, 'next': 0.0, 'last_status': '', 'paused_note': '',
@@ -3015,9 +3044,9 @@ def _xfer_loop() -> None:
 
 # ============ v3.22.0 音乐定时转移（与视频喂料/定时转移彻底分开） ============
 # 视频链路：源目录 → 待整理目录 → 「整理网盘文件」（organize-p115，视频流水线）
-# 音乐链路：源目录 → ETKN 的 115 待整理目录 → 「音乐整理」（POST /api/music-organizer/run）
+# 音乐链路：源目录 → OSM 的 115 待整理目录 → 「音乐整理」（POST /api/music-organizer/run）
 # 为什么必须分开：视频流水线把音频判成「非视频」移入未识别目录，收尾还会把整根删进 115 回收站；
-# 而音乐整理只认 ETKN 的 p115.save_path_cid（待整理目录），所以目标默认就是它，配错会直接报 422。
+# 而音乐整理只认 OSM 的 p115.save_path_cid（待整理目录），所以目标默认就是它，配错会直接报 422。
 _MUSIC_EXT = ('.flac', '.ape', '.wav', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wv',
               '.dsf', '.dff', '.aif', '.aiff', '.alac', '.mka', '.cue', '.lrc', '.tak')
 _VIDEO_EXT = ('.mkv', '.mp4', '.avi', '.ts', '.m2ts', '.rmvb', '.wmv', '.mov', '.flv',
@@ -3082,7 +3111,7 @@ def _mxfer_trigger_music() -> dict:
     # v3.23.11：音乐链关停时一律不触发（这是唯一收口，所有补跑/重试都走这里）
     if not SETTINGS.get('mxfer_enabled'):
         return {'ok': False, 'skipped': 'music_chain_disabled', 'queued': 0, 'existing': 0}
-    # v3.23.3：ETKN 扫 115 时偶尔被 115 断连（RemoteDisconnected）→ 接口 500。
+    # v3.23.3：OSM 扫 115 时偶尔被 115 断连（RemoteDisconnected）→ 接口 500。
     # 这不是配置问题，重试就能过，所以这里自带 3 次重试（20s/40s 退避）。
     last = (0, {})
     for _i in range(3):
@@ -3103,7 +3132,7 @@ def _mxfer_trigger_music() -> dict:
 
 
 def _music_queue_depth() -> tuple:
-    """ETKN 里音乐整理任务（task_key=organize-music）的 (运行数, 排队数)。
+    """OSM 里音乐整理任务（task_key=organize-music）的 (运行数, 排队数)。
     用于「队列太深就先别搬」与「等全部音乐任务清空」，避免边扫边搬导致源文件快照失效。"""
     run = que = 0
     for state in ('running', 'queued'):
@@ -3277,12 +3306,12 @@ def _music_fast_depth() -> dict:
 
 
 def _mxfer_probe_music(cache_sec: int = 300) -> dict:
-    """让 ETKN 自己判「待整理目录里有没有待整理的专辑」——比自己爬目录判准且便宜。
+    """让 OSM 自己判「待整理目录里有没有待整理的专辑」——比自己爬目录判准且便宜。
 
     v3.22.5：视频整理与音乐整理共用「待整理目录」。视频流水线会把音频当「非视频」
     移进未识别目录、再删掉空根，排队中的音乐任务随即报「文件不存在/源文件已变化」。
     音乐夹常常是 歌手/专辑/CD1/曲目 多层结构，靠 em 自己按扩展名探测既慢又容易漏，
-    而 /api/music-organizer/run 本身就是 ETKN 的扫描入口：返回 queued/existing 即说明
+    而 /api/music-organizer/run 本身就是 OSM 的扫描入口：返回 queued/existing 即说明
     目录里确有专辑。结果缓存 300 秒，避免视频触发流程被反复扫描拖慢。
     """
     now = time.time()
@@ -3333,8 +3362,8 @@ def _video_organize_running() -> bool:
 
 
 def _mxfer_watch_music(run_ids: list) -> None:
-    """等「音乐整理」全部结束（本批 + ETKN 自己追加的收尾任务）→ 推送结果 → 按秒数搬下一批。
-    只看本批 run_ids 不够：ETKN 会追加「待整理音乐收尾」任务，且边扫边搬会让排队中的
+    """等「音乐整理」全部结束（本批 + OSM 自己追加的收尾任务）→ 推送结果 → 按秒数搬下一批。
+    只看本批 run_ids 不够：OSM 会追加「待整理音乐收尾」任务，且边扫边搬会让排队中的
     任务拿到过期快照（报「源文件已消失/已变化」）。所以判据是全局音乐队列清零。"""
     deadline = time.time() + 8 * 3600
     t0 = time.time()
@@ -3363,13 +3392,13 @@ def _mxfer_watch_music(run_ids: list) -> None:
     mins = int((time.time() - t0) // 60)
     lines = ['本批 %d 张专辑：成功 %d · 失败 %d · 用时 %d 分' % (len(run_ids), ok, failed, mins)]
     if last_run or last_que:
-        lines.append('ETKN 里仍有 %d 张在整理（运行 %d / 排队 %d），本批之外的专辑还在跑'
+        lines.append('OSM 里仍有 %d 张在整理（运行 %d / 排队 %d），本批之外的专辑还在跑'
                      % (last_run + last_que, last_run, last_que))
     else:
-        lines.append('ETKN 音乐整理队列已清空（没有遗留待整理专辑）')
+        lines.append('OSM 音乐整理队列已清空（没有遗留待整理专辑）')
     if failed_titles:
         lines.append('失败：' + '、'.join(failed_titles[:3]) + ('…' if len(failed_titles) > 3 else ''))
-        lines.append('这些专辑仍在待整理目录，下一轮会自动再试一次；连续失败请到 ETKN 任务中心看重试记录')
+        lines.append('这些专辑仍在待整理目录，下一轮会自动再试一次；连续失败请到 OSM 任务中心看重试记录')
     if SETTINGS.get('mxfer_enabled'):
         lines.append('%d 秒后转移下一批（源目录还有内容就继续）' % c['delay'])
     _mxfer_push('mxfer', '音乐整理完成', lines, 'green' if not failed else 'yellow')
@@ -3569,7 +3598,7 @@ def _music_fail_save() -> None:
 
 
 def _music_err_text(err: str) -> str:
-    """把 ETKN 的英文/内部错误翻译成用户看得懂的一句话。"""
+    """把 OSM 的英文/内部错误翻译成用户看得懂的一句话。"""
     e = (err or '').lower()
     if 'could not recover a parent id' in e or '目录详情未包含目标目录' in (err or ''):
         return '115 目录列表暂时不一致（115 侧刚移动/缓存未落定），一般自动重试就能过'
@@ -3778,9 +3807,9 @@ def _cd2_mkcol(dav_dir: str, name: str) -> bool:
 
 
 def _staging_cue_fix(dry_run: bool = False) -> dict:
-    """把「多音轨 + 残留 .cue」的专辑里的 cue 挪走，让 ETKN 能正常整理。
+    """把「多音轨 + 残留 .cue」的专辑里的 cue 挪走，让 OSM 能正常整理。
 
-    背景（2026-11-27 实证）：ETKN 音乐整理见到夹里有 .cue 就按「整轨专辑」跳过，
+    背景（2026-11-27 实证）：OSM 音乐整理见到夹里有 .cue 就按「整轨专辑」跳过，
     任务状态却是 succeeded，于是每 5 分钟重排一次、永远不前进（蔡淳佳/蔡琴/费玉清
     连续 3 轮都是「跳过 115 整轨专辑」）。这些 cue 多半是 EAC 抓轨残留，FILE 指向的
     wav 早就不在了。判定用「音轨数 ≥3」：真整轨（1~2 个大文件 + cue）不动，
@@ -3972,7 +4001,7 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         # v3.23.3：待整理目录里有专辑但音乐队列是空的（触发接口 500 / em 重启丢触发）
         # → 自己补触发一次，2 分钟冷却，避免 45 秒一轮把接口打满。
         try:
-            # v3.23.8：音乐链关闭时不再补触发——补触发就是让 ETKN 去扫 115，
+            # v3.23.8：音乐链关闭时不再补触发——补触发就是让 OSM 去扫 115，
             # 用户在跑视频整理时明确要求别碰 115 音乐接口。
             if SETTINGS.get('mxfer_enabled') and \
                     time.time() - float(_music_trigger_state.get('ts') or 0) >= 120:
@@ -4019,7 +4048,7 @@ def _music_finish_tick(dry_run: bool = False) -> str:
     retry_wait = 0
     if flist:
         _r0 = flist[0][1] or ''
-        # 405 后 ETKN 会把 get_info 冷却 300 秒（_BACKEND_FAILURE_COOLDOWN_SECONDS），
+        # 405 后 OSM 会把 get_info 冷却 300 秒（_BACKEND_FAILURE_COOLDOWN_SECONDS），
         # 这窗口里重试必再失败，所以要等够 6 分钟。
         retry_wait = 360 if ('parent id' in _r0.lower() or '目录详情' in _r0) else 60
     lines = ['本批 %d 张专辑：成功 %d · 失败 %d · 用时 %d 分' % (len(ids) or prev, ok, failed, mins)]
@@ -4029,7 +4058,7 @@ def _music_finish_tick(dry_run: bool = False) -> str:
         reason = _music_err_text(flist[0][1])
         lines.append('主要原因：' + reason)
         if any((_music_fail['items'].get(t) or {}).get('n', 0) >= 2 for t, _ in flist):
-            lines.append('其中有的专辑已重复失败 2 次以上，115 侧可能有残留空目录，必要时到 ETKN 任务中心手动删掉重放')
+            lines.append('其中有的专辑已重复失败 2 次以上，115 侧可能有残留空目录，必要时到 OSM 任务中心手动删掉重放')
         lines.append('失败专辑仍留在待整理目录，em 约 %d 分钟后自动补一轮' % max(1, retry_wait // 60))
     else:
         lines.append('音乐整理队列已清空，专辑已按模板归档到 115 音乐目录并生成本地 STRM')
@@ -4087,7 +4116,7 @@ def _music_finish_tick(dry_run: bool = False) -> str:
             hl = ['这些专辑已连续失败 3 次以上，em 每次都会自动重试，但反复失败通常是 115 侧目录残留或文件本身有问题：']
             for t, n, e in hot[:5]:
                 hl.append('· %s（%d 次）：%s' % (t, n, _music_err_text(e)[:40]))
-            hl.append('建议：到 115「媒体库-ETKN/待整理目录」看该专辑目录是否为空壳；空壳直接删掉，音乐文件重新放一份即可')
+            hl.append('建议：到 115「媒体库-OSM/待整理目录」看该专辑目录是否为空壳；空壳直接删掉，音乐文件重新放一份即可')
             if not dry_run:
                 _mxfer_push('music_fail_alert', '音乐整理连续失败', hl, 'yellow')
             print('[music_done] 连续失败告警：%d 张' % len(hot), flush=True)
@@ -4130,7 +4159,7 @@ def _mxfer_loop() -> None:
                 continue
             _mrun, _mque = _music_queue_depth()
             if (_mrun + _mque) > c['qmax']:
-                _mxfer_state['paused_note'] = ('ETKN 音乐整理队列 %d 个（运行 %d / 排队 %d）超过上限 %d，先不搬'
+                _mxfer_state['paused_note'] = ('OSM 音乐整理队列 %d 个（运行 %d / 排队 %d）超过上限 %d，先不搬'
                                                % (_mrun + _mque, _mrun, _mque, c['qmax']))
                 _mxfer_state['next'] = now + 60
                 continue
@@ -4417,6 +4446,402 @@ def _qb_loop() -> None:
             print('[qb] 异常：%s: %s' % (type(e).__name__, e), flush=True)
 
 
+# ============ v3.25.0 qB 完成种子「巡逻转移」（本地 → 115 待整理 → 整理入库 → 删种删本地） ============
+# 背景：OSM 1.0.x 的完成回调恒返回 non_osm_torrent（见 devops/osm-pt-engine-ops），
+# 下载完成后没人把它送进 115。巡逻转移就是这条兜底通道：定时扫 qB 里 100% 且带 osm 标签的种子，
+# 拷到 115 中转目录（CD2 FUSE 写入即上传）→ 服务端移到「待整理目录」→ 触发 organize-p115 →
+# 下一轮发现待整理里的文件已被整理挪走（=已入库）→ 删种 + 删本地文件。
+_patrol_state = {'last': 0.0, 'next': 0.0, 'running': False, 'last_status': '',
+                 'last_error': '', 'last_counts': {}, 'last_item': '',
+                 'last_progress': '', 'last_ts': '', 'last_organize': ''}
+_patrol_lock = threading.Lock()
+_PATROL_FILE = os.path.join(os.path.dirname(SETTINGS_PATH) or '.', 'patrol_transfer.json')
+_PATROL_DONE_KEEP_DAYS = 30
+_PATROL_STUCK_SEC = 6 * 3600
+
+
+def _patrol_cfg() -> dict:
+    """巡逻转移参数（全部来自设置页）。115 路径以 115 根为基准，容器内路径 = mount_root + 115 路径。"""
+    def _v115(k, dflt):
+        v = (SETTINGS.get(k) or dflt).strip().strip('/')
+        return '/' + v if v else '/' + dflt.strip('/')
+    return {
+        'enabled': bool(SETTINGS.get('patrol_enabled')),
+        'iv': max(0, min(1440, int(SETTINGS.get('patrol_interval_min') or 0))),
+        'src': (SETTINGS.get('patrol_src_root') or '/media3/qb').strip().rstrip('/'),
+        'root': (SETTINGS.get('patrol_mount_root') or '/cloud115').strip().rstrip('/'),
+        'stage': _v115('patrol_stage_dir', '/媒体库-OSM/待整理目录'),
+        'tmp': _v115('patrol_tmp_dir', '/OSM临时目录'),
+        'min_mb': max(0, int(SETTINGS.get('patrol_min_size_mb') or 0)),
+        'batch': max(1, min(10, int(SETTINGS.get('patrol_batch_limit') or 2))),
+        'tag': (SETTINGS.get('patrol_tag') or '').strip().lower(),
+        'del_after': bool(SETTINGS.get('patrol_del_after_ingest')),
+        'qb_host': (SETTINGS.get('qb_host') or '').strip().rstrip('/'),
+        'qb_user': (SETTINGS.get('qb_user') or '').strip(),
+        'qb_pwd': SETTINGS.get('qb_pass') or '',
+    }
+
+
+def _patrol_now() -> str:
+    return datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _patrol_load() -> dict:
+    try:
+        with open(_PATROL_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get('items'), dict):
+            return d
+    except Exception:
+        pass
+    return {'items': {}}
+
+
+def _patrol_save(st: dict) -> None:
+    try:
+        tmp = _PATROL_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, _PATROL_FILE)
+    except Exception as e:
+        print('[patrol] 状态写入失败：%s: %s' % (type(e).__name__, e), flush=True)
+
+
+def _patrol_du(path: str) -> int:
+    """文件/目录总字节数；不存在返回 -1。"""
+    if not os.path.exists(path):
+        return -1
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return -1
+    n = 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                n += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return n
+
+
+def _patrol_copy(src: str, dst: str) -> int:
+    """本地 → FUSE（写入即上传）。返回写入字节数。"""
+    n = 0
+    if os.path.isdir(src):
+        os.makedirs(dst, exist_ok=True)
+        for root, _dirs, files in os.walk(src):
+            rel = os.path.relpath(root, src)
+            out = dst if rel == '.' else os.path.join(dst, rel)
+            os.makedirs(out, exist_ok=True)
+            for fn in files:
+                s = os.path.join(root, fn)
+                if os.path.islink(s) or not os.path.isfile(s):
+                    continue
+                _patrol_state['last_progress'] = (rel + '/' + fn) if rel != '.' else fn
+                shutil.copyfile(s, os.path.join(out, fn))
+                n += os.path.getsize(s)
+    else:
+        os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+        _patrol_state['last_progress'] = os.path.basename(src)
+        shutil.copyfile(src, dst)
+        n = os.path.getsize(src)
+    return n
+
+
+def _patrol_trigger_organize() -> str:
+    """拷完后触发一次「整理网盘文件」（幂等：多派一次也只是空跑）。"""
+    payload = {'parameters': {'trigger': 'patrol', 'task_key': 'organize-p115',
+                              'module_key': 'p115_organize', 'handoff_mode': 'independent'}}
+    s, b = _post_organize_p115(payload)
+    if s in (200, 201, 202):
+        rid = (b or {}).get('workflow_run_id') if isinstance(b, dict) else None
+        if rid:
+            try:
+                _watch_shell_run(int(rid), 'feed')
+            except Exception:
+                pass
+        _patrol_state['last_organize'] = _patrol_now()
+        return 'ok'
+    return 'http %s' % s
+
+
+def _patrol_items_brief(limit: int = 8) -> list:
+    """给面板的状态行：最近几项（暂存中/待删/失败）。"""
+    st = _patrol_load()
+    rows = []
+    for v in (st.get('items') or {}).values():
+        if not isinstance(v, dict):
+            continue
+        if v.get('status') not in ('copying', 'staged', 'error', 'del_fail', 'stuck'):
+            continue
+        rows.append({'name': (v.get('name') or '')[:60], 'status': v.get('status'),
+                     'size_gb': round((int(v.get('size') or 0)) / 1073741824.0, 2),
+                     'at': str(v.get('started_at') or v.get('staged_at') or '')[:19],
+                     'err': (v.get('err') or '')[:80]})
+    rows.sort(key=lambda x: x['at'], reverse=True)
+    return rows[:limit]
+
+
+def _patrol_status_dict() -> dict:
+    """面板/接口共用的巡逻状态。"""
+    return {'enabled': bool(SETTINGS.get('patrol_enabled')),
+            'interval_min': int(SETTINGS.get('patrol_interval_min') or 0),
+            'next_ts': float(_patrol_state.get('next') or 0),
+            'last_ts': float(_patrol_state.get('last') or 0),
+            'last_status': _patrol_state.get('last_status') or '',
+            'last_error': _patrol_state.get('last_error') or '',
+            'last_counts': dict(_patrol_state.get('last_counts') or {}),
+            'last_item': _patrol_state.get('last_item') or '',
+            'last_progress': _patrol_state.get('last_progress') or '',
+            'last_organize': _patrol_state.get('last_organize') or '',
+            'running': bool(_patrol_state.get('running')),
+            'items': _patrol_items_brief()}
+
+
+def _patrol_once(force: bool = False) -> str:
+    """一轮巡逻：收尾已暂存的 → 搬新完成的。返回 ok/idle/off/nocfg/busy/error。"""
+    c = _patrol_cfg()
+    if not c['qb_host'] or not c['qb_user']:
+        _patrol_state['last_error'] = '未配置 qB 地址或账号'
+        return 'nocfg'
+    if not c['stage'] or not c['tmp'] or not c['root']:
+        _patrol_state['last_error'] = '未配置 115 中转/待整理目录'
+        return 'nocfg'
+    if not force and not c['enabled']:
+        return 'off'
+    if not os.path.isdir(c['root']):
+        _patrol_state['last_error'] = '115 挂载点不存在：%s（检查容器是否挂了 CD2 FUSE）' % c['root']
+        return 'nocfg'
+    if _patrol_state['running']:
+        return 'busy'
+    with _patrol_lock:
+        if _patrol_state['running']:
+            return 'busy'
+        _patrol_state['running'] = True
+    _patrol_state['last_error'] = ''
+    try:
+        st = _patrol_load()
+        items = st['items']
+        qb = _QbClient(c['qb_host'], c['qb_user'], c['qb_pwd'])
+        qb.login()
+        tor = qb.call('/api/v2/torrents/info')
+        if not isinstance(tor, list):
+            raise RuntimeError('qB 种子列表读取失败')
+        by = {(t.get('hash') or '').lower(): t for t in tor}
+        counts = {'staged': 0, 'deleted': 0, 'bytes': 0, 'skip': 0, 'stuck': 0, 'err': 0}
+        # 待整理目录的权威清单（CD2 云侧，不受 FUSE 缓存过期影响）：判断「整理是否已把文件挪走」
+        cli = _cd2_api()
+        stage_set = set()
+        if cli is not None:
+            try:
+                stage_set = {e.get('name') for e in cli.list('/115' + c['stage']) if isinstance(e, dict)}
+            except Exception as e:
+                print('[patrol] 读待整理目录失败：%s: %s' % (type(e).__name__, e), flush=True)
+
+        # ① 收尾：已暂存项在「待整理目录」里消失 = 整理已把它挪走（入库或转未识别）→ 删种 + 删本地
+        for h, it in list(items.items()):
+            if not isinstance(it, dict) or it.get('status') != 'staged':
+                continue
+            sp = it.get('staged_path') or ''
+            _nm = it.get('name') or ''
+            if not sp or not _nm:
+                it['status'] = 'lost'
+                continue
+            _present = (_nm in stage_set) if cli is not None else os.path.exists(sp)
+            if _present and cli is None and not os.path.exists(sp):
+                _present = False
+            if _present:
+                # 长时间没被整理走：每 30 分钟补派一次整理（幂等），6 小时以上再告警
+                if time.time() - float(it.get('staged_at') or 0) > 1800 and \
+                        time.time() - float(it.get('reorg_at') or 0) > 1800:
+                    it['reorg_at'] = time.time()
+                    _r = _patrol_trigger_organize()
+                    print('[patrol] 重新触发整理（%s 仍在待整理）：%s' % (_nm, _r), flush=True)
+                if time.time() - float(it.get('staged_at') or 0) > _PATROL_STUCK_SEC and not it.get('stuck'):
+                    it['stuck'] = 1
+                    counts['stuck'] += 1
+                    _alert_push('patrol_stuck', '巡逻转移：暂存后长时间未被整理',
+                                ['%s（%.2f GB）已放进待整理 %d 分钟仍未被动过'
+                                 % (it.get('name'), (int(it.get('size') or 0)) / 1073741824.0,
+                                    int((time.time() - float(it.get('staged_at') or 0)) / 60)),
+                                 '可能整理任务卡住，或文件被判为未识别留在原处'], 'yellow')
+                continue
+            it['status'] = 'ingested'
+            it['ingested_at'] = _patrol_now()
+            if c['del_after']:
+                try:
+                    if h in by:
+                        qb.call('/api/v2/torrents/delete',
+                                {'hashes': h, 'deleteFiles': 'true'}, raw=True)
+                    it['deleted_at'] = _patrol_now()
+                    counts['deleted'] += 1
+                    print('[patrol] 已入库并删除种子/文件：%s' % it.get('name'), flush=True)
+                except Exception as e:
+                    it['status'] = 'del_fail'
+                    it['err'] = str(e)[:120]
+                    counts['err'] += 1
+
+        # ② 新候选：100% + 带 osm 标签 + 本地仍在下载根内
+        cands = []
+        for t in tor:
+            h = (t.get('hash') or '').lower()
+            if not h:
+                continue
+            _prev = items.get(h)
+            if isinstance(_prev, dict):
+                # 已搬/搬中/已入库的不重复搬；上一轮失败的 30 分钟后允许重试
+                if _prev.get('status') != 'error':
+                    continue
+                _t0 = str(_prev.get('started_at') or '')
+                try:
+                    _age = time.time() - datetime.strptime(_t0, '%Y-%m-%d %H:%M:%S').replace(tzinfo=TZ).timestamp()
+                except Exception:
+                    _age = 1e9
+                if _age < 1800:
+                    continue
+            if float(t.get('progress') or 0) < 0.999:
+                continue
+            if c['tag'] and c['tag'] not in str(t.get('tags') or '').lower():
+                continue
+            cp = t.get('content_path') or ''
+            if not cp or not (cp == c['src'] or cp.startswith(c['src'] + '/')):
+                continue
+            if not os.path.exists(cp):
+                continue
+            size = int(t.get('size') or 0)
+            if size < c['min_mb'] * 1024 * 1024:
+                counts['skip'] += 1
+                continue
+            if str(t.get('state') or '') in ('moving', 'checkingUP', 'checkingDL', 'metaDL', 'allocating'):
+                continue
+            cands.append((h, t, cp, size))
+        cands.sort(key=lambda x: x[3])          # 小件优先，先出成绩
+        for h, t, cp, size in cands[:c['batch']]:
+            name = (t.get('name') or os.path.basename(cp) or h).strip().replace('/', '_')
+            rec = {'hash': h, 'name': name, 'size': size, 'src': cp,
+                   'status': 'copying', 'started_at': _patrol_now(), 'staged_at': 0}
+            items[h] = rec
+            _patrol_save(st)
+            _patrol_state['last_item'] = name
+            _patrol_state['last_progress'] = ''
+            # 中转名就是最终名：临时目录 OSM 不扫，不必加后缀；加后缀会让整理拿到 *.patrolpart
+            tmp115 = c['tmp'] + '/' + name
+            stage115 = c['stage'] + '/' + name
+            try:
+                if name in stage_set:
+                    raise RuntimeError('待整理目录已有同名项，跳过（人工处理后再来）')
+                tmpbox = c['root'] + tmp115
+                if os.path.isdir(tmpbox):
+                    shutil.rmtree(tmpbox, ignore_errors=True)
+                elif os.path.exists(tmpbox):
+                    os.remove(tmpbox)
+                os.makedirs(os.path.dirname(tmpbox) or c['root'], exist_ok=True)
+                _patrol_copy(cp, tmpbox)
+                got = _patrol_du(tmpbox)
+                if got <= 0 or abs(got - size) > max(65536, int(size * 0.005)):
+                    raise RuntimeError('拷贝体积不符：本地 %d / 种子 %d' % (got, size))
+                if cli is None:
+                    raise RuntimeError('CD2 API 未就绪，无法把文件挪进待整理目录')
+                # 注意：CD2 gRPC 的路径是网盘命名空间（含盘名 115），不是 115 根相对路径
+                ok_mv, err_mv = cli.move(['/115' + tmp115], '/115' + c['stage'], policy='skip')
+                if not ok_mv:
+                    raise RuntimeError('CD2 移动失败：%s' % str(err_mv)[:120])
+                moved = False
+                for _i in range(45):        # 115 移动是异步的：以 CD2 列目录为准，最多等 90 秒
+                    try:
+                        names_now = {e.get('name') for e in cli.list('/115' + c['stage']) if isinstance(e, dict)}
+                    except Exception:
+                        names_now = set()
+                    if name in names_now:
+                        moved = True
+                        break
+                    time.sleep(2)
+                if not moved:
+                    raise RuntimeError('移动后 90 秒内待整理目录未见目标')
+                stage_set.add(name)
+                rec['status'] = 'staged'
+                rec['staged_path'] = c['root'] + stage115
+                rec['staged_at'] = time.time()
+                counts['staged'] += 1
+                counts['bytes'] += got
+                print('[patrol] 已暂存到 115 待整理：%s（%.2f GB）' % (name, got / 1073741824.0), flush=True)
+            except Exception as e:
+                rec['status'] = 'error'
+                rec['err'] = str(e)[:160]
+                counts['err'] += 1
+                print('[patrol] 转移失败 %s：%s' % (name, rec['err']), flush=True)
+            _patrol_save(st)
+
+        if counts['staged']:
+            time.sleep(20)          # 等 CD2 把 FUSE 缓存里的数据真正推上 115，再让 OSM 去整理
+            r = _patrol_trigger_organize()
+            if r != 'ok' and not _patrol_state['last_error']:
+                _patrol_state['last_error'] = '已暂存 %d 项，触发整理失败：%s' % (counts['staged'], r)
+
+        # ③ 清理陈旧记录（保留 30 天，防重复搬运同一 hash）
+        cutoff = time.time() - _PATROL_DONE_KEEP_DAYS * 86400
+        for h, it in list(items.items()):
+            if not isinstance(it, dict):
+                items.pop(h, None)
+                continue
+            if it.get('status') in ('ingested', 'lost', 'stuck', 'del_fail') and \
+                    float(it.get('staged_at') or 0) < cutoff:
+                items.pop(h, None)
+        _patrol_save(st)
+
+        _patrol_state['last_counts'] = counts
+        _patrol_state['last_ts'] = _patrol_now()
+        if counts['staged'] or counts['deleted']:
+            _patrol_state['last_status'] = 'ok'
+            _alert_push('patrol_ok', '巡逻转移完成',
+                        ['本轮：新暂存 %d 项（%.2f GB），入库确认后删种 %d 个'
+                         % (counts['staged'], counts['bytes'] / 1073741824.0, counts['deleted']),
+                         '源：%s → 115 %s' % (c['src'], c['stage'])])
+            return 'ok'
+        _patrol_state['last_status'] = 'idle'
+        return 'idle'
+    except Exception as e:
+        _patrol_state['last_error'] = '%s: %s' % (type(e).__name__, str(e)[:130])
+        _patrol_state['last_status'] = 'error'
+        print('[patrol] 异常：%s' % _patrol_state['last_error'], flush=True)
+        return 'error'
+    finally:
+        _patrol_state['running'] = False
+        _patrol_state['last'] = time.time()
+
+
+def _patrol_loop() -> None:
+    """按「巡逻间隔」执行；开关关 / 间隔 0 / 未配账号 → 空转不动作。"""
+    while True:
+        time.sleep(20)
+        try:
+            c = _patrol_cfg()
+            if (not c['enabled'] or not c['iv'] or not c['qb_host'] or not c['qb_user']):
+                if _patrol_state['next']:
+                    _patrol_state['next'] = 0.0
+                continue
+            now = time.time()
+            if not _patrol_state['next']:
+                _patrol_state['next'] = now + 60        # 开启后首轮 1 分钟即开跑
+                print('[patrol] 巡逻转移已启动：每 %d 分钟一轮，源 %s → 115 %s'
+                      % (c['iv'], c['src'], c['stage']), flush=True)
+                continue
+            if _patrol_state['next'] > now + c['iv'] * 60:      # 间隔改小 → 按新节奏
+                _patrol_state['next'] = now + c['iv'] * 60
+            if now < _patrol_state['next'] or _patrol_state['running']:
+                continue
+            s = _patrol_once(force=True)
+            _patrol_state['next'] = time.time() + c['iv'] * 60
+            if s not in ('idle', 'off'):
+                print('[patrol] 结果：%s，下一轮 %s'
+                      % (s, datetime.fromtimestamp(_patrol_state['next'], TZ).strftime('%H:%M:%S')),
+                      flush=True)
+        except Exception as e:
+            print('[patrol] 异常：%s: %s' % (type(e).__name__, e), flush=True)
+
+
 # ============ v2.7 静止告警自动处置（只 restart etkn，禁重建） ============
 _auto_state = {'restarts': [], 'pending': None}   # restarts=24h 窗口时刻表；pending=观察期任务
 
@@ -4431,7 +4856,7 @@ def _auto_restart_allowed() -> str:
 
 
 def _auto_restart_etkn() -> tuple:
-    """执行 docker restart etkn（SSH 白名单单命令；monitor 容器内无 docker/sock）。
+    """执行 docker restart osm（SSH 白名单单命令；monitor 容器内无 docker/sock）。
     返回 (是否成功, 输出摘要)。"""
     PW = str(os.environ.get('SUDO_PASSWORD') or '')   # v2.8.17：compose env_file 注入优先
     for line in ('/hermes/.env', '/app/hermes/.env', '/vol1/@appdata/trim.hermes/hermes/.env'):
@@ -4448,14 +4873,14 @@ def _auto_restart_etkn() -> tuple:
     if not PW:
         return False, '宿主凭据不可读（hermes/.env 缺 SUDO_PASSWORD）'
     cmd = ("sshpass -p %s ssh -p %s -o StrictHostKeyChecking=no -o ConnectTimeout=10 "
-           "%s@%s \"echo %s | sudo -S -p '' docker restart etkn\"" % (
+           "%s@%s \"echo %s | sudo -S -p '' docker restart osm\"" % (
                shlex.quote(PW), shlex.quote(os.environ.get('SSH_PORT', '22')),
                shlex.quote(os.environ.get('SSH_USER', 'root')),
                shlex.quote(os.environ.get('SSH_HOST', '')),
                shlex.quote(PW)))
     try:
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=90)
-        ok = r.returncode == 0 and 'etkn' in (r.stdout or '')
+        ok = r.returncode == 0 and 'osm' in (r.stdout or '')
         return ok, (r.stdout or r.stderr).strip().replace('\n', ' ')[:120]
     except Exception as e:
         return False, str(e)[:120]
@@ -4479,6 +4904,20 @@ def _auto_stall_handler(rid, c, kind: str = 'org') -> None:
             return
         _auto_state['pending'] = None  # 观察期已过才告警 → 视为新事件，走正常护栏
     why = _auto_restart_allowed()
+    # v3.25 大合集保护：运行时长不足 60 分钟的批次不自动取消。
+    # 千集动漫的 organize 阶段会长时间不写日志，取消只会把没整理完的目录留在待整理区，
+    # 下一轮 dst_guard 又把它派出去，形成「取消→重派→再取消」的死循环（12-06 航海王连环 6 次即此）。
+    _d0c = _parse_ts((c or {}).get('started_at'))
+    if isinstance(_d0c, datetime):        # v3.25.3：本函数内 now=time.time() 是 float，
+        _d0c = _d0c.timestamp()           # _parse_ts 返回 datetime → 相减 TypeError，
+    if _d0c:                              # 异常被 alarm_loop 吞掉 → 自动取消一直没生效
+        _run_min_c = (now - _d0c) / 60
+        if _run_min_c < AUTO_CANCEL_MIN_MIN:
+            _alert_push('stall', '整理任务静止（大合集保护，暂不取消）', [
+                f'任务 #{rid}「{(c or {}).get("title", "")[:40]}」已静止，但运行仅 {int(_run_min_c)} 分钟',
+                f'未达自动取消门槛 {AUTO_CANCEL_MIN_MIN} 分钟，先不打断（大合集整理常长时间无日志）',
+                '若持续无推进，到门槛后仍会自动取消并冷却重派'], tcolor='orange')
+            return
     # v3.21（2026-11-24 #192783）：先取消僵任务，再考虑重启。
     # 任务线程卡在 sleep/等限速位时，重启容器只会把 DB 里的 run 留成 running 僵尸行
     # （线程已死、行不结束，队列看着一直有任务），而取消能立刻结束该行并让下一轮重派。
@@ -4487,7 +4926,9 @@ def _auto_stall_handler(rid, c, kind: str = 'org') -> None:
     s, b = api_post(f'/api/workflows/{rid}/cancel')
     if s == 200 and isinstance(b, dict) and b.get('cancelled'):
         _loop_cancel_state['done'].add(rid)
-        tail = '取消后队列归零，下一轮整理会重新派发；若同一目录再卡同一位置，需查 115 限速/接口'
+        _organize_state['hold_until'] = now + STALL_HOLD_MIN * 60   # v3.25：冷却期内不自动重派
+        tail = ('取消后队列归零，%d 分钟内不再自动重派该目录；同一目录反复卡同一位置需查 115 限速/接口'
+                % STALL_HOLD_MIN)
         if kind == 'music':
             tail = '取消后已立即重新排队这张专辑（若反复卡同一张，查 115 限速/目录残留）'
             try:
@@ -4500,6 +4941,11 @@ def _auto_stall_handler(rid, c, kind: str = 'org') -> None:
             f'任务 #{rid}「{(c or {}).get("title", "")[:40]}」长时间无日志输出，已直接取消',
             tail,
             f'任务 ID：{rid}'], tcolor='green')
+        # v3.26：同一夹 24h 内第 2 次静止 → 审计后决定是否整夹隔离（防漏整理）
+        try:
+            _stall_repeat_guard(rid, (c or {}).get('title') or '')
+        except Exception as e:
+            print('[stall] repeat guard 启动失败：%s' % str(e)[:100], flush=True)
         return
     if why:
         _alert_push('stall', '整理任务静止（自动重启受限）', [
@@ -4552,6 +4998,7 @@ def _auto_loop_cancel(rid, c) -> None:
     now = time.time()
     _loop_cancel_state['cancels'].append(now)
     _loop_cancel_state['done'].add(rid)
+    _organize_state['hold_until'] = now + STALL_HOLD_MIN * 60       # v3.25：空转取消同样冷却
     title = ((c or {}).get('title') or '')[:40]
     if s == 200 and isinstance(b, dict) and b.get('cancelled'):
         _alert_push('auto_cancel', '已自动取消空转任务', [
@@ -4971,11 +5418,11 @@ def run_speed_round(alert: bool = True):
     if not targets:
         return []
     results = []
-    # v3.18.22：先问 ETKN 自己，再逐域名打真实业务请求
+    # v3.18.22：先问 OSM 自己，再逐域名打真实业务请求
     self_probe = etkn_self_probe()
     _id_hash, ws_headers, id_err = _etkn_identity()
     for t in targets:
-        px, via = _speedtest_proxy(t['host'], t.get('proxy'))   # v2.9.2 跟随 ETKN 口径
+        px, via = _speedtest_proxy(t['host'], t.get('proxy'))   # v2.9.2 跟随 OSM 口径
         prb = t.get('probe') or 'http'
         r = speedtest_one(t['host'], proxy=px, path=t.get('path') or '/', probe=prb,
                           headers=(ws_headers if prb == 'ws' else None))
@@ -5093,6 +5540,400 @@ def _run_counts(t: dict):
     return media, ok, bad, ok + bad + int(t.get('active_count') or 0)
 STALL_GRACE_MIN = 30          # 大文件宽限阈值（分钟）
 STALL_GRACE_RUNTIME_MIN = 60  # 触发宽限的运行时长下限（分钟）
+# v3.25：大合集（如千集动漫）在 p115-organize 阶段长时间无日志 ≠ 卡死，
+# 旧逻辑运行满 60 分钟才放宽，导致 10 分钟即被自动取消 → 重派 → 死循环。
+AUTO_CANCEL_MIN_MIN = 60      # 自动取消的最小运行时长（分钟）：告警可早、动手要晚
+STALL_HOLD_MIN = 45           # 自动取消后暂停自动重派同一待整理目录的时长（分钟）
+
+
+def _stall_hold_min() -> int:
+    """v3.25：自动取消后的冷却剩余分钟数（0=无冷却）。"""
+    try:
+        return max(0, int((float(_organize_state.get('hold_until') or 0) - time.time()) / 60))
+    except Exception:
+        return 0
+
+# v3.25.2：坏文件导致的探测死循环检测。两种签名：
+# ①probe_all_fail:N —— 连续「成功 0，失败 N」，阈值 3 轮 / 30 分钟；
+# ②probe_stuck:ok:bad —— 部分失败但进度不再增长（成功数与失败数都不变），阈值 3 轮 / 20 分钟。
+# 为什么加②：#244805 就是「成功 9，失败 1」反复刷、进度不动，卡 24 分钟；只看①永远不触发，
+# 而它每轮都写日志，静止判据（看日志尾时间）也不会响。
+_PROBE_FAIL_RE = re.compile(r'媒体信息提取完成：成功\s*0，失败\s*(\d+)')
+_PROBE_STUCK_RE = re.compile(r'媒体信息提取进度：\d+/\d+，成功\s*(\d+)，失败\s*(\d+)')
+# v3.26 「未入库」原因分类（防漏整理：只有已确认重复/槽位跳过才允许整夹隔离）
+_REJ_DUP_RE = re.compile(r'(.+?) 未入库：已存在相同 SHA1')
+_REJ_SLOT_RE = re.compile(r'(.+?) 未入库：槽位')
+_REJ_PROBE_RE = re.compile(r'(.+?) 未入库：媒体信息探测失败')
+_REJ_OTHER_RE = re.compile(r'(.+?) 未入库：(.{0,40})')
+_VIDEO_EXT = ('.mkv', '.mp4', '.avi', '.ts', '.m2ts', '.rmvb', '.mov', '.wmv', '.flv', '.iso')
+_probe_loop_state = {}      # rid -> {'sig','since','n','alerted'}
+
+
+def _probe_loop_sig(last_msg: str) -> str:
+    """从最新一条日志生成死循环签名；无异常返回 ''。"""
+    m = _PROBE_FAIL_RE.search(last_msg or '')
+    if m:
+        return 'probe_all_fail:%s' % m.group(1)
+    m2 = _PROBE_STUCK_RE.search(last_msg or '')
+    if m2 and int(m2.group(2)) > 0:
+        return 'probe_stuck:%s:%s' % (m2.group(1), m2.group(2))
+    return ''
+
+
+def _probe_loop_tick(rid: int, sig: str) -> None:
+    now = time.time()
+    st = _probe_loop_state.get(rid)
+    if not sig:
+        _probe_loop_state.pop(rid, None)
+        return
+    partial = sig.startswith('probe_stuck:')
+    need_min = 20 if partial else 30
+    if not st or st.get('sig') != sig:
+        _probe_loop_state[rid] = {'sig': sig, 'since': now, 'n': 1, 'alerted': False}
+        return
+    st['n'] = int(st.get('n') or 0) + 1
+    mins = int((now - st['since']) / 60)
+    if not st.get('alerted') and st['n'] >= 3 and mins >= need_min:
+        st['alerted'] = True
+        if partial:
+            _ok_n, _bad_n = sig.split(':')[1], sig.split(':')[2]
+            _alert_push('stall', '整理任务疑似死循环（探测失败且进度不动）', [
+                f'任务 #{rid} 连续 {st["n"]} 轮停在「成功 {_ok_n}，失败 {_bad_n}」，已持续 {mins} 分钟',
+                '坏文件探测不通过 → OSM 反复重试同一批，进度不再前进',
+                'OM 正在自动处置：取消任务 → 把失败文件移入未识别目录 → 重派整理'],
+                tcolor='orange')
+        else:
+            _alert_push('stall', '整理任务疑似死循环（媒体信息探测全部失败）', [
+                f'任务 #{rid} 连续 {st["n"]} 轮「媒体信息提取完成：成功 0，失败 {sig.split(":")[-1]}」，已持续 {mins} 分钟',
+                '多半是坏文件（0 字节 / 非视频 / 全填充）导致探测永久失败，OSM 会一直重试不放弃',
+                'OM 正在自动处置：取消任务 → 把失败文件移入未识别目录 → 重派整理'],
+                tcolor='orange')
+        _probe_loop_remedy(rid, st['n'], mins)
+
+
+# v3.25.2：坏文件死循环自动处置（用户 2026-12-06 定：「咱们自己加补丁，不给作者提意见了」）。
+# 判据与告警同源：连续 ≥3 轮「成功 0，失败 N」且持续 ≥30 分钟。动作三步：
+# ①取消失活任务 ②把日志里点名的探测失败文件移进未识别目录 ③重派整理。
+# 为什么必须搬文件：OSM 对探测失败的文件没有重试上限、且复用过期直链，单个坏档就能把
+# 整批锁死（12-06 #244049 卡 5 小时 40 分、#244805 卡 24 分钟）。只取消不隔离，下一轮
+# 同一文件必再卡，所以隔离才是止血点。
+_PROBE_REMEDY_MIN = 30
+_PROBE_NAME_RE = re.compile(r'媒体信息探测失败：(.+?)：')
+_probe_remedy_state = {'done': set(), 'busy': set()}
+
+
+def _probe_failed_names(rid, pages: int = 6) -> list:
+    """从任务日志点名提取探测失败文件名（去重保序，最多 20 个）。
+
+    大任务一次跑 4–5 万条日志，失败行可能早于最新一页，所以按 before_id 向前翻几页
+    （每页 500，最多 6 页≈3000 条）；正常死循环场景失败行就写在最近几十分钟里，
+    第一页即可命中。
+    """
+    out = []
+    before = None
+    for _ in range(max(1, pages)):
+        try:
+            q = f'/api/workflows/{rid}/logs?limit=500' + (f'&before_id={before}' if before else '')
+            s, b = api_get(q)
+            if s != 200:
+                break
+            items = b.get('items') if isinstance(b, dict) else b
+            items = items or []
+            if not items:
+                break
+            for it in items:
+                m = _PROBE_NAME_RE.search(str(it.get('message') or ''))
+                if not m:
+                    continue
+                n = m.group(1).strip()
+                if n and n not in out:
+                    out.append(n)
+            if out:
+                break
+            ids = [it.get('id') for it in items if it.get('id')]
+            if not ids or len(items) < 500:
+                break
+            before = min(ids)
+        except Exception as e:
+            print('[probe_loop] 取失败文件名单出错：%s' % str(e)[:100], flush=True)
+            break
+    return out[:20]
+
+
+def _unrecog_dir() -> str:
+    """未识别目录：与待整理目录同级（OSM 配置 unrecognized_name=未识别目录）。"""
+    base = (SETTINGS.get('feed_dst_dir') or '').rstrip('/')
+    return (base.rsplit('/', 1)[0] + '/未识别目录') if base else ''
+
+
+def _staging_find_path(name: str, max_depth: int = 3):
+    """在待整理目录里递归找同名文件（OSM 允许一级子目录），返回完整路径或 None。"""
+    root = (SETTINGS.get('feed_dst_dir') or '').rstrip('/')
+    if not root or not name:
+        return None
+
+    def walk(d, depth):
+        r = _cd2_list_entries(d)
+        if not r:
+            return None
+        dirs, files = r
+        if name in files:
+            return d + '/' + name
+        if depth <= 0:
+            return None
+        for sub in dirs:
+            p = walk(d + '/' + sub, depth - 1)
+            if p:
+                return p
+        return None
+
+    try:
+        return walk(root, max_depth)
+    except Exception:
+        return None
+
+
+def _run_reject_audit(rid, pages: int = 12):
+    """统计本 run 的「未入库」原因集合。
+
+    dup=已在库（SHA1 相同）、slot=槽位规则跳过、probe=媒体信息探测失败、other=其余原因。
+    判据用途：只有「全部文件都属于 dup/slot、且一个 probe/other 都没有」才允许整夹隔离。
+    """
+    dup, slot, probe, other = set(), set(), set(), {}
+    before = None
+    for _ in range(max(1, pages)):
+        q = f'/api/workflows/{rid}/logs?limit=500' + (f'&before_id={before}' if before else '')
+        s, b = api_get(q)
+        if s != 200:
+            break
+        items = (b.get('items') if isinstance(b, dict) else b) or []
+        if not items:
+            break
+        for it in items:
+            msg = str(it.get('message') or '')
+            if '未入库' not in msg:
+                continue
+            m = _REJ_DUP_RE.search(msg)
+            if m:
+                dup.add(m.group(1).strip())
+                continue
+            m = _REJ_SLOT_RE.search(msg)
+            if m:
+                slot.add(m.group(1).strip())
+                continue
+            m = _REJ_PROBE_RE.search(msg)
+            if m:
+                probe.add(m.group(1).strip())
+                continue
+            m = _REJ_OTHER_RE.search(msg)
+            if m:
+                k = m.group(2).strip()[:40]
+                other[k] = other.get(k, 0) + 1
+        ids = [it.get('id') for it in items if it.get('id')]
+        if not ids or len(items) < 500:
+            break
+        before = min(ids)
+    covered = dup | slot | probe
+    return {'dup': dup, 'slot': slot, 'probe': probe, 'other': other,
+            'total': len(covered), 'safe_dup_only': bool(covered) and not probe and not other}
+
+
+def _folder_video_files(path, depth: int = 2) -> list:
+    """列夹内（含一级子目录）的视频文件名。"""
+    out = []
+    r = _cd2_list_entries(path)
+    if not r:
+        return out
+    dirs, files = r
+    out += [f for f in files if f.lower().endswith(_VIDEO_EXT)]
+    if depth > 0:
+        for d in dirs:
+            out += _folder_video_files(path.rstrip('/') + '/' + d, depth - 1)
+    return out
+
+
+def _run_root_paths(rid) -> list:
+    """从 run 参数的 root_ids 反查 115 上的完整路径（用于定位整夹）。"""
+    out = []
+    try:
+        s, b = api_get(f'/api/workflows/{rid}')
+        if s != 200 or not isinstance(b, dict):
+            return out
+        ids = ((b.get('parameters') or {}).get('root_ids') or [])
+        for cid in ids[:20]:
+            s2, b2 = api_get('/api/configuration/p115/directories?cid=%s&path_only=true' % cid)
+            if s2 == 200 and isinstance(b2, dict):
+                p = ((b2.get('current') or {}).get('path') or '').strip('/')
+                if p:
+                    out.append('/115/' + p)
+    except Exception:
+        pass
+    return out
+
+
+def _quarantine_roots(rid, roots) -> tuple:
+    """二次静止时调用：确认整夹全部「已在库/槽位跳过」后才整夹移到 已跳过-重复-日期。
+
+    安全闸门（用户要求：不能漏整理）：
+      ① 审计里必须有 dup/slot，且 probe=0、other=0；
+      ② 逐夹列出视频文件，要求「每一个文件都出现在审计的 dup/slot 名单里」，
+         只要有一个文件没被处理过，就放弃移动并告警。
+    """
+    aud = _run_reject_audit(rid)
+    if not aud['safe_dup_only']:
+        return [], aud, '存在未处理/探测失败的文件，拒绝移动'
+    names = aud['dup'] | aud['slot']
+    dst = '/115/媒体库-OSM/已跳过-重复-' + _now().strftime('%Y%m%d')
+    moved = []
+    for p in roots:
+        if not p:
+            continue
+        files = _folder_video_files(p)
+        if not files:
+            return moved, aud, f'{p.rsplit("/", 1)[-1]}：夹内没列出视频文件，拒绝移动'
+        missing = [f for f in files if f not in names]
+        if missing:
+            return moved, aud, ('%s：有 %d 个文件没有「已在库/跳过」记录（例：%s），拒绝移动'
+                                % (p.rsplit('/', 1)[-1], len(missing), missing[0][:40]))
+    try:
+        c = _cd2_api()
+        if c is not None:
+            try:
+                c.mkdir(dst)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for p in roots:
+        if not p:
+            continue
+        ok, err = _cd2_move_path(p, dst)
+        if ok:
+            moved.append(p)
+    return moved, aud, ''
+
+
+def _stall_repeat_guard(rid, title: str = '') -> None:
+    """同一夹 24 小时内第二次静止 → 审计后决定是否整夹隔离（后台线程）。"""
+    def _work():
+        try:
+            roots = _run_root_paths(rid)
+            if not roots:
+                _alert_push('stall', '静止重复但定位不到整夹', [
+                    f'任务 #{rid}「{title[:40]}」24 小时内第二次静止',
+                    '拿不到 root_ids/路径，未做任何移动；请人工核查待整理目录'],
+                    tcolor='orange')
+                return
+            hist = _organize_state.setdefault('stall_cancel_hist', {})
+            now_ts = time.time()
+            for p in roots:
+                hist.setdefault(p, []).append(now_ts)
+                hist[p] = [t for t in hist[p] if now_ts - t < 86400]
+            repeat = [p for p in roots if len(hist[p]) >= 2]
+            for p in list(hist):
+                if not hist[p]:
+                    hist.pop(p, None)
+            if not repeat:
+                return
+            moved, aud, why = _quarantine_roots(rid, repeat)
+            if moved:
+                _alert_push('auto_cancel', '同一夹反复静止，已隔离已确认重复的内容', [
+                    f'任务 #{rid} 在 24 小时内第 2 次静止',
+                    '审计：%d 个文件全部为「已在库/槽位跳过」，无探测失败、无其他未处理原因' % aud['total'],
+                    '已整夹移到 /115/媒体库-OSM/已跳过-重复-今天日期/（文件没删，可随时移回）',
+                    '移回办法：面板设置页 CD2 或 115 客户端把夹子挪回 待整理目录 即可重新整理'],
+                    tcolor='green')
+            else:
+                _alert_push('stall', '同一夹反复静止，但未自动隔离（防漏整理）', [
+                    f'任务 #{rid} 24 小时内第 2 次静止',
+                    '原因：' + (why or '审计未通过'),
+                    '审计：dup %d、slot %d、probe %d、other %d'
+                    % (len(aud['dup']), len(aud['slot']), len(aud['probe']), sum(aud['other'].values())),
+                    '已只取消、不移动；请人工确认后再处理'])
+        except Exception as e:
+            _alert_push('stall', '反复静止处置异常', [f'任务 #{rid}', str(e)[:150]])
+    threading.Thread(target=_work, daemon=True).start()
+
+
+def _probe_remedy_exec(rid: int, n: int, mins: int, cancel: bool = True,
+                       names=None, move: bool = True) -> dict:
+    """执行处置并返回结果字典（告警与 HTTP 接口共用，便于验证与手动触发）。"""
+    res = {'run_id': rid, 'names': list(names or []), 'moved': [], 'bad': [],
+           'cancelled': False, 'rerun': None, 'unrec': _unrecog_dir()}
+    if not res['names']:
+        res['names'] = _probe_failed_names(rid)
+    if cancel:
+        s, b = api_post(f'/api/workflows/{rid}/cancel')
+        res['cancelled'] = bool(s == 200 and isinstance(b, dict) and b.get('cancelled'))
+        res['cancel_http'] = '%s %s' % (s, str(b)[:100])
+        if not res['cancelled']:
+            return res
+        time.sleep(12)              # 等 OSM 释放句柄，避免刚搬走又被旧任务扫到
+    unrec = res['unrec']
+    for nm in res['names']:
+        p = _staging_find_path(nm)
+        if not p:
+            res['bad'].append('%s：待整理里没找到' % nm[:50])
+            continue
+        if not move:
+            res['bad'].append('%s：仅体检（%s）' % (nm[:50], p))
+            continue
+        ok, err = _cd2_move_path(p, unrec)
+        if ok:
+            res['moved'].append(nm)
+        else:
+            res['bad'].append('%s：%s' % (nm[:50], (err or '')[:60]))
+    if res['moved']:
+        try:
+            s2, b2 = _post_organize_p115({'parameters': {
+                'trigger': 'probe-loop-remedy', 'task_key': 'organize-p115',
+                'module_key': 'p115_organize', 'handoff_mode': 'independent'}})
+            res['rerun'] = (b2 or {}).get('workflow_run_id') if isinstance(b2, dict) else None
+            res['rerun_http'] = s2
+        except Exception as e:
+            res['rerun_err'] = str(e)[:80]
+    return res
+
+
+def _probe_loop_remedy(rid: int, n: int, mins: int) -> None:
+    """后台执行：取消 → 隔离失败文件 → 重派整理；全程只动日志点名的文件。"""
+    if rid in _probe_remedy_state['done'] or rid in _probe_remedy_state['busy']:
+        return
+    if not (SETTINGS['push_enabled'] and SETTINGS.get('auto_cancel_enabled', True)):
+        return
+    _probe_remedy_state['busy'].add(rid)
+
+    def _work():
+        try:
+            r = _probe_remedy_exec(rid, n, mins)
+            if not r['cancelled']:
+                _alert_push('probe_loop', '坏文件死循环：自动取消失败', [
+                    f'任务 #{rid} 连续 {n} 轮探测全失败（{mins} 分钟），自动取消失败',
+                    r.get('cancel_http') or '',
+                    '请手动取消，并把失败文件移出待整理目录'],
+                    tcolor='orange')
+                return
+            lines = [f'任务 #{rid} 连续 {n} 轮「成功 0，失败 N」（{mins} 分钟）已自动取消']
+            if r['moved']:
+                lines.append('已隔离 %d 个探测失败文件到未识别目录：%s'
+                             % (len(r['moved']), '、'.join(x[:40] for x in r['moved'][:3])))
+            if r['bad']:
+                lines.append('未搬走 %d 个：%s' % (len(r['bad']), '；'.join(r['bad'][:3])))
+            if r['moved']:
+                lines.append('已重派整理' + (f'（新任务 #{r["rerun"]}）' if r['rerun']
+                                            else f'，OSM 返回 HTTP {r.get("rerun_http")}'))
+            else:
+                lines.append('失败文件没搬走 → 同一批会再次卡住，请手动移出待整理目录')
+            _alert_push('auto_cancel', '已自动处置坏文件死循环', lines,
+                        tcolor='green' if r['moved'] else 'orange')
+        except Exception as e:
+            _alert_push('probe_loop', '坏文件死循环自动处置异常', [f'任务 #{rid}', str(e)[:150]])
+        finally:
+            _probe_remedy_state['busy'].discard(rid)
+            _probe_remedy_state['done'].add(rid)
+
+    threading.Thread(target=_work, daemon=True).start()
+
 
 _organize_state = {'snap': {}, 'stall_fired': {}, 'stall_last_push': {}, 'prev_queued': 0,
                    'last_clear_at': None, 'pending_clear': False,
@@ -5183,6 +6024,7 @@ def check_organize_running(now=None):
     for rid, c in cur.items():                    # 每任务一次日志尾时间（判据主信号，判据与快照共用）
         info = _log_last_time(rid)
         c['last_at'] = info[0] if info else None
+        c['last_msg'] = (info[1] if info else '') or ''
 
     # v3.22.7：音乐整理任务同样纳入静止告警。此前只挑 ORGANIZE_PREFIXES（网盘整理/刮削入库/
     # 手动整理网盘文件），音乐任务标题是「音乐整理 · 歌手 - 专辑」→ 64 分钟卡住也不报警。
@@ -5200,10 +6042,13 @@ def check_organize_running(now=None):
 
     prev = _organize_state['snap']
     gone = [rid for rid in prev if rid not in cur]
+    for _r in list(_probe_loop_state):          # 任务结束后清理探测死循环计数
+        if _r not in cur and _r not in mcur:
+            _probe_loop_state.pop(_r, None)
 
     # ---- v2.5.4/5 批次累计 + 清空提醒（取代单任务完成即推） ----
     # v2.5.5 统计漏项修复：快照差分只做「批开始/批结束」判据；任务/媒体统计改为
-    # 清空时按批时间窗（batch.started_at→now）从 ETKN 查询终态整理类任务累加，
+    # 清空时按批时间窗（batch.started_at→now）从 OSM 查询终态整理类任务累加，
     # 不再依赖 running 快照捕获（快任务在两次检查之间完成/监控重启时旧机制必漏）。
     batch = _organize_state['batch']
     any_final_seen = bool(gone)          # 本轮有快照任务离开 running（旧机制信号）
@@ -5365,7 +6210,7 @@ def check_organize_running(now=None):
             org_keys = ('网盘整理', '刮削入库', '手动整理网盘文件')
             a_run = sum((by.get(k) or {}).get('running', 0) for k in org_keys)
             a_que = sum((by.get(k) or {}).get('queued', 0) for k in org_keys)
-            lines = ['✅ ETKN 整理任务已清空，可以整理下一批']
+            lines = ['✅ OSM 整理任务已清空，可以整理下一批']
             scope = SETTINGS['finish_scope']
             # v2.8.11 排版：每行一字段、左对齐（预览样卡用户已确认）
             f_show = 0 if scope == 'ok' else batch['failed']
@@ -5507,6 +6352,7 @@ def check_organize_running(now=None):
         stalls = [(rid, c, prev) for rid, c in cur.items()]
         stalls += [(rid, c, _msnap) for rid, c in mcur.items()]   # v3.22.7 音乐任务一起盯
         for rid, c, prev_m in stalls:
+            _probe_loop_tick(rid, _probe_loop_sig(c.get('last_msg') or ''))
             last_iso = c.get('last_at')
             old = prev_m.get(rid)
             if last_iso:                                  # 主判据：日志尾时间变化=有推进
@@ -5526,8 +6372,11 @@ def check_organize_running(now=None):
                 d0g = _parse_ts(c['started_at'])
                 if d0g:
                     run_min = (now - d0g).total_seconds() / 60
-                    if run_min >= STALL_GRACE_RUNTIME_MIN:  # 大文件宽限：运行超1小时阈值放宽
-                        eff_thr = STALL_GRACE_MIN
+                    # v3.25 自适应：阈值不低于已运行时长（上限 30 分钟）。
+                    # 12 分钟的批次要静止 12 分钟才算异常，避免大合集刚起跑就被判死。
+                    eff_thr = max(thr_min, min(STALL_GRACE_MIN, int(run_min)))
+                    if run_min >= STALL_GRACE_RUNTIME_MIN:
+                        eff_thr = max(eff_thr, STALL_GRACE_MIN)
             if still_min >= eff_thr:
                 last_push = _organize_state['stall_last_push'].get(rid, 0)
                 now_ts = time.time()
@@ -5852,7 +6701,9 @@ def _today_done_loop() -> None:
             pass
         finally:
             _today_done['scanning'] = False
-        time.sleep(60)   # 整轮后休 1 分钟再扫（新鲜度 ≤ 一轮耗时+1 分钟）
+        # 2026-12-04：OSM workflow 列表单次写 ~25MB 临时文件（页缓存计入 cgroup，曾多次 memcg OOM）。
+        # 今日明细重扫周期由 60s 放宽到 TODAY_DONE_INTERVAL（默认 300s），压掉 ~4/5 的列表翻页。
+        time.sleep(int(os.environ.get('TODAY_DONE_INTERVAL', '300')))
 
 
 def collect_today_done(today_prefix: str):
@@ -5911,7 +6762,7 @@ _dayweek_cache = {'ts': 0.0, 'date': '', 'day': None, 'week': None, 'rebuilding'
                   'unrec': 0, 'bad_tasks': 0, 'unrec_today': 0, 'by_kind_fail': {}}
 _DAYWEEK_INTERVAL = 60    # v2.9.2.13：1 分钟一轮（旧值 900 是为全量翻页 ~350s/轮让路；
                           # 现改为 2 个轻量记录接口，一轮 0.2s，今日完成可近实时——
-                          # 该数字每天都在涨，刷新间隔直接决定它与 ETKN 记录页的偏差）
+                          # 该数字每天都在涨，刷新间隔直接决定它与 OSM 记录页的偏差）
 
 
 def _dayweek_daily_path() -> str:
@@ -5984,7 +6835,7 @@ def _dayweek_daily_save(tbl: dict) -> None:
 def _records_success_since(iso_from: str):
     """v2.9.2.13 整理记录口径：返回 processed_at >= iso_from 且 status=success 的记录条数。
 
-    ⚠️ 必须用 record_total，不能用 total —— ETKN 的 total 是「分页分组数」
+    ⚠️ 必须用 record_total，不能用 total —— OSM 的 total 是「分页分组数」
     （电视剧 success 记录按 tmdb_id+分类+季+入库方式归成一组，p115_repository.list_records
     的 page_key），record_total 才是 sum(group_size)=记录条数。实测同一请求
     total=7520 而 record_total=77500。
@@ -6000,7 +6851,7 @@ def _records_success_since(iso_from: str):
 
 
 def _dayweek_rebuild() -> None:
-    """v2.9.2.13：今日/本周完成改为「整理记录口径」直读 ETKN 记录接口（2 个轻量请求）。
+    """v2.9.2.13：今日/本周完成改为「整理记录口径」直读 OSM 记录接口（2 个轻量请求）。
 
     为什么废弃 v2.8.17 的 workflows 翻页扫描（今日值长期偏低的真根因）：
     旧方案按 `/api/workflows?status=succeeded` 翻页、累加 batch_ingest(刮削入库) 的
@@ -6018,9 +6869,9 @@ def _dayweek_rebuild() -> None:
     新实现与文案对齐，只取 status=success（已识别/完成），与「完成」二字一致。
 
     v2.9.4.1（2026-09-26 用户拍板）：窗口由「近 7 天滚动」改为**自然周**
-    （周一 00:00 起，北京时间）。⚠️ 这与 ETKN 自己 UI 的「本周处理」口径**不再一致**——
-    实测 ETKN `stats.thisWeek` = 「近 7 天滚动 × 全状态（含未识别）」，
-    而这里是「自然周 × 仅 success」。这是**有意分歧**，别再照着 ETKN UI 去「对齐」。
+    （周一 00:00 起，北京时间）。⚠️ 这与 OSM 自己 UI 的「本周处理」口径**不再一致**——
+    实测 OSM `stats.thisWeek` = 「近 7 天滚动 × 全状态（含未识别）」，
+    而这里是「自然周 × 仅 success」。这是**有意分歧**，别再照着 OSM UI 去「对齐」。
     另：daily.json 里仍写今日 succ（记录口径），供历史回溯与预热使用。"""
     if _dayweek_cache['rebuilding']:
         return
@@ -6115,10 +6966,10 @@ def _dayweek_loop() -> None:
 
 def collect_records_day(today_prefix: str):
     """今日媒体记录（p115/records）——全站统一媒体口径。
-    v2.8.13 修复：不再信 API 的 total 字段——ETKN records 列表 total 与实收条数严重
+    v2.8.13 修复：不再信 API 的 total 字段——OSM records 列表 total 与实收条数严重
     不符（实证 9/20：total=130 而实收 1299），改为一页 per_page=1000 实收 len() 计数
     （今日千条量级一页可收全；深页 page=2 实测 0 条，无需翻页）。
-    v2.8.24 修复：per_page=1000 大页在 ETKN 繁忙时可 >30s 超时（9/22 实锤，卡死
+    v2.8.24 修复：per_page=1000 大页在 OSM 繁忙时可 >30s 超时（9/22 实锤，卡死
     poll_once 首轮 55 分钟）→ 改 200/页×最多 5 页实收计数（今日千条 2 页可收全，
     单页负载低不再触发服务端慢查询；页满 200 且不足 5 页时继续，收全即停）。"""
     out = {}
@@ -6204,10 +7055,10 @@ def compute_eta(done_recent: list, remaining_media: int, running_task: dict = No
 
 
 # ---------- v2.9.2 测速口径跟随 ETKN（不硬编码代理） ----------
-# 面板的测速必须和 ETKN 业务走同一条路：ETKN 的代理写在它容器的
+# 面板的测速必须和 OSM 业务走同一条路：OSM 的代理写在它容器的
 # HTTP_PROXY/HTTPS_PROXY/NO_PROXY 里（compose env）。这里通过已有的宿主 SSH 通道读
-# etkn 容器的**实时 env**（不落盘、不硬编码）——用户在 ETKN 侧换代理，面板下一轮自动跟随。
-_etkn_net_cache = {'ts': 0.0, 'proxy': None, 'noproxy': [], 'src': u'未取到 ETKN 代理（按直连）'}
+# etkn 容器的**实时 env**（不落盘、不硬编码）——用户在 OSM 侧换代理，面板下一轮自动跟随。
+_etkn_net_cache = {'ts': 0.0, 'proxy': None, 'noproxy': [], 'src': u'未取到 OSM 代理（按直连）'}
 
 
 def _host_password() -> str:
@@ -6245,15 +7096,15 @@ def _host_ssh(cmd: str, timeout: int = 20):
         return False, ''
 
 
-# ---------- v2.9.22 ETKN bind-mount 补丁自检（v2.9.24 覆盖第三处 p115；v2.9.25 上游 rebase 检查覆盖全部三处） ----------
-# 背景：ETKN 本体是 vendor 镜像 hbq0405/etkn:latest，飞牛上没有源码工程，我们改代码的
+# ---------- v2.9.22 OSM bind-mount 补丁自检（v2.9.24 覆盖第三处 p115；v2.9.25 上游 rebase 检查覆盖全部三处） ----------
+# 背景：OSM 本体是 vendor 镜像 hbq0405/etkn:latest，飞牛上没有源码工程，我们改代码的
 # 唯一路子是往 docker-compose.yml 里追加 bind-mount 覆盖 vendor 模块。于是每次更新镜像
 # 都可能踩两个坑：
 #   ① compose 被重写 → mount 行丢了 → 补丁静默失效（fulfilled 退回 ~22s，功能不坏但变慢）
 #   ② 镜像里上游改了同一个文件 → 我们的是「整文件副本」补丁 → 会把新版盖回去，上游修复丢失
 #      三处补丁（repository / shared_pool / p115）逐个比对，任一跑偏都报 need_rebase=true
 # 检查逻辑放在**宿主脚本**里（monitor 容器内没有 docker CLI，也没挂 docker.sock）：
-#   /vol1/1000/docker/etkn-monitor/scripts/etkn-patch-check.sh
+#   /vol1/1000/docker/osm-monitor/scripts/etkn-patch-check.sh
 # 脚本输出 JSON、退出码 0=正常 / 1=有问题。本模块只负责调用 + 推送。
 # ⚠️ 面板走 EdgeOne CDN（源站 15s 超时）→ 自检必须异步，绝不能在请求线程里等 SSH。
 _PATCH_SCRIPT = str(os.environ.get('PATCH_CHECK_SCRIPT') or '').strip()
@@ -6263,7 +7114,7 @@ _patch_job = {'running': False, 'result': None, 'err': '', 'ts': 0.0,
 _patch_job_lock = threading.Lock()
 
 # v3.18.12 一键修复：rebase job 状态（复用 _patch_job 模式）
-_REBASE_SCRIPT = '/vol1/1000/docker/etkn/auto_rebase_patch.py'
+_REBASE_SCRIPT = '/vol1/1000/docker/osm/auto_rebase_patch.py'
 _rebase_job = {'running': False, 'ok': None, 'err': '', 'ts': 0.0, 'started': 0.0, 'log': ''}
 _rebase_job_lock = threading.Lock()
 # [2026-11-23] 修复单：13:48 的 rebase 期间本容器被重启，内存里的 job 状态清零，
@@ -6365,9 +7216,9 @@ def _rebase_do():
         _rebase_job['interrupted'] = False
     _rebase_state_save()
     if ok:
-        _alert_push('patch', 'ETKN 补丁自动修复完成', ['shared_pool.py 已 rebase 到最新镜像'], tcolor='green')
+        _alert_push('patch', 'OSM 补丁自动修复完成', ['shared_pool.py 已 rebase 到最新镜像'], tcolor='green')
     else:
-        _alert_push('patch', 'ETKN 补丁自动修复失败', [log_tail[-150:]], tcolor='red')
+        _alert_push('patch', 'OSM 补丁自动修复失败', [log_tail[-150:]], tcolor='red')
     _patch_job_start('dedup')
 
 
@@ -6397,6 +7248,8 @@ def _rebase_job_state() -> dict:
 
 def _patch_check_run(timeout: int = 120):
     """跑一次宿主上的补丁自检脚本。返回 (ok, dict|None, err)。"""
+    # 2026-12-04 停用：OSM/Go 单二进制已无 Python 补丁体系，自检恒报 40+ 项失败。
+    return False, None, '补丁自检已停用（OSM/Go 版无 Python 补丁体系）'
     if not _PATCH_SCRIPT:
         return False, None, '未配置 PATCH_CHECK_SCRIPT（见 .env.example）'
     pw = _host_password()
@@ -6461,11 +7314,11 @@ def _patch_do(push: str = 'none') -> dict:
         _patch_job['alerted'] = '' if res.get('ok') else key
     if push != 'none' and (push == 'always' or changed) and SETTINGS.get('push_enabled'):
         if res.get('ok'):
-            _alert_push('patch', 'ETKN 补丁自检通过',
+            _alert_push('patch', 'OSM 补丁自检通过',
                         ['2 个补丁（repository / shared_pool）的部署链 + 上游一致性 全部正常'],
                         tcolor='green')
         else:
-            _alert_push('patch', 'ETKN 补丁自检未通过（更新镜像后必查）',
+            _alert_push('patch', 'OSM 补丁自检未通过（更新镜像后必查）',
                         _patch_alert_lines(res), tcolor='yellow')
     return res
 
@@ -6491,14 +7344,14 @@ def _patch_job_state() -> dict:
 
 
 def _patch_loop() -> None:
-    """2026-12-03 停用：ETKN 已迁到 OSM（Go 单二进制），20 条 Python 补丁与 43 项自检全部失效。
+    """2026-12-03 停用：OSM 已迁到 OSM（Go 单二进制），20 条 Python 补丁与 43 项自检全部失效。
     这里直接退出，避免每小时推一次「补丁自检未通过」的假告警。"""
     print('%s [patch] 补丁自检已停用（OSM/Go 版无 Python 补丁体系）' % _now().strftime('%H:%M:%S'), flush=True)
     return
 
 
 def _noproxy_hit(host: str, patterns) -> bool:
-    """host 是否命中 ETKN 的 no_proxy（精确 / 后缀 / *.后缀）。"""
+    """host 是否命中 OSM 的 no_proxy（精确 / 后缀 / *.后缀）。"""
     h = (host or '').lower().rstrip('.')
     for p in patterns or []:
         q = str(p).strip().lower().rstrip('.')
@@ -6516,9 +7369,9 @@ def _etkn_net_env(force: bool = False):
     now = time.time()
     if not force and _etkn_net_cache['ts'] and now - _etkn_net_cache['ts'] < 300:
         return _etkn_net_cache
-    cname = os.environ.get('ETKN_CONTAINER', 'etkn')
+    cname = _env('CONTAINER', 'osm')
     ok, out = _host_ssh("docker inspect %s --format '{{json .Config.Env}}'" % cname)
-    proxy, noproxy, src = None, [], u'未取到 ETKN 代理（按直连）'
+    proxy, noproxy, src = None, [], u'未取到 OSM 代理（按直连）'
     if ok and out:
         try:
             d = {}
@@ -6530,21 +7383,21 @@ def _etkn_net_env(force: bool = False):
             if m:
                 proxy = m.group(1)
             noproxy = [x for x in re.split(r'[,\s]+', d.get('no_proxy', '')) if x]
-            src = (u'跟随 ETKN 代理 ' + proxy) if proxy else u'ETKN 未设代理（按直连）'
+            src = (u'跟随 OSM 代理 ' + proxy) if proxy else u'OSM 未设代理（按直连）'
         except Exception:
-            src = u'解析 ETKN env 失败（按直连）'
+            src = u'解析 OSM env 失败（按直连）'
     _etkn_net_cache.update({'ts': now, 'proxy': proxy, 'noproxy': noproxy, 'src': src})
     return _etkn_net_cache
 
 
 # v2.9.2.7 ETKN「在用域名」取样。用户规则：
-#   目标 ∈ ETKN 在用的域名  → 跟随 ETKN 口径（经 ETKN 的代理 CONNECT）
-#   目标 ∉ ETKN 在用的域名  → 走软路由口径（不经 ETKN 代理），含 em 以后新加的目标
-# 这个集合必须**动态取样**：用户改了 ETKN 的配置，em 自动跟着变，em 侧不改任何配置。
+#   目标 ∈ OSM 在用的域名  → 跟随 OSM 口径（经 OSM 的代理 CONNECT）
+#   目标 ∉ OSM 在用的域名  → 走软路由口径（不经 OSM 代理），含 em 以后新加的目标
+# 这个集合必须**动态取样**：用户改了 OSM 的配置，em 自动跟着变，em 侧不改任何配置。
 _etkn_deps_cache = {'ts': 0.0, 'hosts': set(),
-                    'src': u'未取到 ETKN 在用域名（回退：一律跟随 ETKN）'}
+                    'src': u'未取到 OSM 在用域名（回退：一律跟随 OSM）'}
 
-# ETKN 配置里带 URL 的字段（GET /api/configuration/<key> 的 payload）
+# OSM 配置里带 URL 的字段（GET /api/configuration/<key> 的 payload）
 _ETKN_URL_SOURCES = (
     ('/api/configuration/tmdb', 'base_url'),
     ('/api/configuration/bangumi', 'base_url'),
@@ -6556,18 +7409,18 @@ _ETKN_URL_SOURCES = (
 # v2.9.2.9：某些取样源还隐含「同模块的另一个域名」，配置里不体现，按源补上
 #   fanart 模块在用 → 元数据走 webservice.fanart.tv，图片走 assets.fanart.tv（两张网）
 _ETKN_SOURCE_EXTRA = {'/api/configuration/fanart': ('assets.fanart.tv',)}
-# 隐含域名：ETKN 配置里只有开关、URL 写在 ETKN 代码里，配置查不到，只能内置映射
+# 隐含域名：OSM 配置里只有开关、URL 写在 OSM 代码里，配置查不到，只能内置映射
 _ETKN_IMPLIED = {'tmdb': 'image.tmdb.org', 'fanart': 'assets.fanart.tv'}
-# v2.9.2.9 硬编码域名：ETKN 代码里的常量 URL，配置里完全没有，只能内置
+# v2.9.2.9 硬编码域名：OSM 代码里的常量 URL，配置里完全没有，只能内置
 #   例：Pro 授权域名（platform/entitlements.py 的 ETK_PRO_AUTH_URL）、
 #       订阅中继域名（integrations/re0.py 的 DEFAULT_RELAY_URL）——
-#       两者都在 ETKN 代码里写死，配置里查不到。
+#       两者都在 OSM 代码里写死，配置里查不到。
 # 开源版默认**为空**（不放任何具体域名）；需要时由部署者用环境变量注入：
-#   ETKN_HARDCODED_DOMAINS="a.example.com,b.example.com"
-# 用途：某版 ETKN 把 Pro 授权地址、订阅中继地址写成**代码常量**，配置里查不到，
-# 只能在这里补，否则「ETKN 在用域名」取样会漏掉这两个。
+#   OSM_HARDCODED_DOMAINS="a.example.com,b.example.com"
+# 用途：某版 OSM 把 Pro 授权地址、订阅中继地址写成**代码常量**，配置里查不到，
+# 只能在这里补，否则「OSM 在用域名」取样会漏掉这两个。
 _ETKN_HARDCODED = tuple(x.strip() for x in
-                        (os.environ.get('ETKN_HARDCODED_DOMAINS') or '').split(',') if x.strip())
+                        (_env('HARDCODED_DOMAINS') or '').split(',') if x.strip())
 
 
 def _pick(d, key):
@@ -6595,11 +7448,11 @@ def _url_host(v) -> str:
 
 
 def _etkn_deps(force: bool = False):
-    """ETKN 当前在用的外部域名集合（从 ETKN 自己的 API 取样，缓存 300s）。
+    """OSM 当前在用的外部域名集合（从 OSM 自己的 API 取样，缓存 300s）。
 
-    取样失败时 hosts 为空 —— 调用方必须回退到 v2.9.2.2 的旧行为（一律跟随 ETKN），
-    绝不能把空集合当成「ETKN 什么都不用」，否则会把全部目标误判成走软路由。
-    总预算 12s：ETKN 挂掉时不能把测速拖死。
+    取样失败时 hosts 为空 —— 调用方必须回退到 v2.9.2.2 的旧行为（一律跟随 OSM），
+    绝不能把空集合当成「OSM 什么都不用」，否则会把全部目标误判成走软路由。
+    总预算 12s：OSM 挂掉时不能把测速拖死。
     """
     now = time.time()
     if not force and _etkn_deps_cache['ts'] and now - _etkn_deps_cache['ts'] < 300:
@@ -6631,7 +7484,7 @@ def _etkn_deps(force: bool = False):
                 src = str(mp.get('image_source') or '')
                 if _ETKN_IMPLIED.get(src):
                     hosts.add(_ETKN_IMPLIED[src])
-                # v2.9.2.9：豆瓣评分域名硬编码在 ETKN 代码里，配置里只有开关
+                # v2.9.2.9：豆瓣评分域名硬编码在 OSM 代码里，配置里只有开关
                 if mp.get('douban_rating_enabled'):
                     hosts.add('frodo.douban.com')
         except Exception:
@@ -6646,11 +7499,11 @@ def _etkn_deps(force: bool = False):
             pass
         hosts.update(_ETKN_HARDCODED)   # v2.9.2.9：代码常量 URL，配置查不到
     if hit:
-        src = u'ETKN 在用 %d 个域名' % len(hosts)
+        src = u'OSM 在用 %d 个域名' % len(hosts)
         if miss:
             src += u'（%s 取样失败）' % ','.join(sorted(set(miss)))
     else:
-        src = u'未取到 ETKN 在用域名（回退：一律跟随 ETKN）'
+        src = u'未取到 OSM 在用域名（回退：一律跟随 OSM）'
     _etkn_deps_cache.update({'ts': now, 'hosts': hosts, 'src': src})
     return _etkn_deps_cache
 
@@ -6670,8 +7523,8 @@ def _etkn_deps_async():
     """非阻塞取用：缓存新鲜就直接给；过期就踢一个后台线程去刷，本次仍返回旧值。
 
     必须有这一层 —— `/api/speed-history` 是**页面加载**时调用的，若在那里同步取样，
-    ETKN 慢或挂掉会把首屏拖住最多 12s。冷启动时 hosts 为空，_speedtest_proxy 会
-    安全回退到「一律跟随 ETKN」。
+    OSM 慢或挂掉会把首屏拖住最多 12s。冷启动时 hosts 为空，_speedtest_proxy 会
+    安全回退到「一律跟随 OSM」。
     """
     d = _etkn_deps_cache
     if time.time() - (d['ts'] or 0) < 300:
@@ -6692,17 +7545,17 @@ def _etkn_deps_public():
 def _speedtest_proxy(host: str, explicit):
     """定这一项走不走代理（v2.9.2.7 用户规则）：
        1) 显式配置优先（手动覆盖）
-       2) ETKN 在用的域名 → 跟随 ETKN 代理（命中 ETKN no_proxy 则直连）
-       3) 其余（ETKN 不用的，含 em 以后新加的）→ 直连，由软路由按自己的规则出
-    取样失败（hosts 为空）时回退到 v2.9.2.2 行为：一律跟随 ETKN。"""
+       2) OSM 在用的域名 → 跟随 OSM 代理（命中 OSM no_proxy 则直连）
+       3) 其余（OSM 不用的，含 em 以后新加的）→ 直连，由软路由按自己的规则出
+    取样失败（hosts 为空）时回退到 v2.9.2.2 行为：一律跟随 OSM。"""
     if explicit:
-        if str(explicit).strip().lower() == 'etkn':
-            # v2.9.2.8 哨兵：按 ETKN 当前口径试算 —— ETKN 还没用这个域名时，
-            # 也能拿到「如果切过去会怎样」的同口径数字（代理地址仍取自 ETKN 取样）
+        if str(explicit).strip().lower() in ('osm', 'etkn'):
+            # v2.9.2.8 哨兵：按 OSM 当前口径试算 —— OSM 还没用这个域名时，
+            # 也能拿到「如果切过去会怎样」的同口径数字（代理地址仍取自 OSM 取样）
             env = _etkn_net_env()
             if env['proxy']:
-                return env['proxy'], u'proxy·ETKN 试算'
-            return None, u'direct·ETKN 未设代理'
+                return env['proxy'], u'proxy·OSM 试算'
+            return None, u'direct·OSM 未设代理'
         return explicit, u'proxy·指定'
     env = _etkn_net_env()
     deps = _etkn_deps_async()
@@ -6712,24 +7565,24 @@ def _speedtest_proxy(host: str, explicit):
     if not env['proxy']:
         return None, u'direct'
     if _noproxy_hit(host, env['noproxy']):
-        return None, u'direct·ETKN no_proxy'
-    return env['proxy'], u'proxy·ETKN'
+        return None, u'direct·OSM no_proxy'
+    return env['proxy'], u'proxy·OSM'
 
 
-# ---------- v3.18.22 探针口径：从「域名可达」升级到「ETKN 那条业务路真的通」 ----------
+# ---------- v3.18.22 探针口径：从「域名可达」升级到「OSM 那条业务路真的通」 ----------
 # 为什么改：签名异常那次，面板测速一路绿（共享中心 666ms、HTTP 404 判 ok），
-# 而 ETKN 实际的控制长连接是不通的 —— 根路径 404 对中心是常态，测它等于没测。
+# 而 OSM 实际的控制长连接是不通的 —— 根路径 404 对中心是常态，测它等于没测。
 # 现在分两层：
 #   ① 逐目标：按配置的 path/probe 发真实请求；probe=ws 打真正的 WebSocket 升级握手
 #      （必须带 X-Server-ID-Hash，否则中心一律 403，测出来的是「探针没带身份」）；
-#   ② ETKN 自身：读它自己的 /api/health 与 /api/shared-pool/status ——
+#   ② OSM 自身：读它自己的 /api/health 与 /api/shared-pool/status ——
 #      它自己说「中心连上了没、签名在线没」，才是第一手结论。
 _CENTER_ID_TTL = 600
 _center_id_cache = {'ts': 0.0, 'hash': '', 'ver': '', 'err': ''}
 
 
 def _etkn_identity() -> tuple[str, dict, str]:
-    """拿 ETKN 的 installation_id 派生的身份材料：(server_id_hash, ws headers, err)。
+    """拿 OSM 的 installation_id 派生的身份材料：(server_id_hash, ws headers, err)。
 
     installation_id 由 Emby 公共信息接口直接给出（/emby/System/Info/Public 的 Id），
     无需登录、不读数据库；server_id_hash = sha256(installation_id)，中心的控制长连接
@@ -6757,7 +7610,7 @@ def _etkn_identity() -> tuple[str, dict, str]:
 
 
 def _ws_headers(ver: str, server_id_hash: str) -> dict:
-    """复刻 ETKN 自己的握手头（integrations/shared_pool.py: _headers）。"""
+    """复刻 OSM 自己的握手头（integrations/shared_pool.py: _headers）。"""
     ver = ver or '1.0.0'
     h = {'Accept': 'application/json', 'User-Agent': f'ETKvNext/{ver}',
          'X-Client-Version': ver, 'X-ETK-Version': ver, 'X-ETKN-Version': ver}
@@ -6786,19 +7639,19 @@ def _probe_verdict(probe: str, status) -> tuple[bool, str]:
 
 
 def etkn_self_probe() -> dict:
-    """ETKN 自己的口径：健康检查 + 共享中心/签名状态（第一手真实状态）。"""
+    """OSM 自己的口径：健康检查 + 共享中心/签名状态（第一手真实状态）。"""
     out = {'ok': False, 'healthy': False, 'api_ms': None, 'center': {},
-           'verdict': 'ETKN 未响应', 'ts': _now().isoformat(timespec='seconds')}
+           'verdict': 'OSM 未响应', 'ts': _now().isoformat(timespec='seconds')}
     t0 = time.perf_counter()
     try:
         st, d = api_get('/api/health')
         out['api_ms'] = round((time.perf_counter() - t0) * 1000)
         out['healthy'] = (st == 200 and str((d or {}).get('status') or '').lower() == 'ok')
     except Exception as exc:
-        out['verdict'] = 'ETKN 接口不通：' + str(exc)[:60]
+        out['verdict'] = 'OSM 接口不通：' + str(exc)[:60]
         return out
     if not out['healthy']:
-        out['verdict'] = f'ETKN 健康检查异常（HTTP {st}）'
+        out['verdict'] = f'OSM 健康检查异常（HTTP {st}）'
         return out
     try:
         _, sp = api_get('/api/shared-pool/status')
@@ -6822,7 +7675,7 @@ def etkn_self_probe() -> dict:
         'remaining_seconds': av.get('remaining_seconds'),
         'limit_seconds': av.get('limit_seconds'),
     }
-    # v3.18.25：中心域名链路实测——「ETKN 自身」原来只有本机接口耗时与状态位，
+    # v3.18.25：中心域名链路实测——「OSM 自身」原来只有本机接口耗时与状态位，
     # 中心域名慢/走错出口时本机接口依然几十毫秒、状态位还可能滞后一轮。这里用与
     # 测速表同一套 WS 升级探测（101=通、404=出口不对、403=身份被拒），把真实链路补进来。
     c = out['center']
@@ -6867,8 +7720,8 @@ def etkn_self_probe() -> dict:
     # 不再整条判红——这类是中心侧签名接口不可达，不影响心跳/信用/WS。
     if out['ok']:
         out['level'] = 'ok'
-    elif (c.get('connected') and (c.get('heartbeat') == 'ok')
-          and c.get('signing_online') is not True and not c.get('banned')):
+    elif ((c.get('heartbeat') == 'ok') and not c.get('banned')
+          and (c.get('signing_online') is not True or not c.get('connected'))):
         out['level'] = 'warn'
     else:
         out['level'] = 'error'
@@ -6885,7 +7738,7 @@ def speedtest_one(host: str, timeout: float = 10.0, proxy: str | None = None,
     t0 = time.perf_counter()
     try:
         if proxy:
-            # 经代理 CONNECT 隧道：模拟 ETKN 业务真实路径（socket 全程代持，分阶段仍可计时）
+            # 经代理 CONNECT 隧道：模拟 OSM 业务真实路径（socket 全程代持，分阶段仍可计时）
             if ':' not in str(proxy):
                 raise ConnectionError(f'代理地址无效（应为主机:端口）：{proxy}')
             phost, pport = str(proxy).rsplit(':', 1)
@@ -6922,7 +7775,7 @@ def speedtest_one(host: str, timeout: float = 10.0, proxy: str | None = None,
             t2b = time.perf_counter()
             r['tls_ms'] = round((t2b - t1) * 1000)
         # v3.18.22：按配置的 path/probe 发真实请求。probe=ws 时发的是真正的
-        # WebSocket 升级握手（101 = 通），并把 ETKN 自己的身份头一起带上 ——
+        # WebSocket 升级握手（101 = 通），并把 OSM 自己的身份头一起带上 ——
         # 中心靠 X-Server-ID-Hash 认设备，不带就是 403，测出来的不是链路问题。
         lines = [f'GET {path or "/"} HTTP/1.1', f'Host: {host}',
                  'User-Agent: etkn-monitor/conn-probe']
@@ -6974,7 +7827,7 @@ _state = {'snapshot': None, 'error': None, 'ts': None, 'hist': deque(maxlen=2000
 
 
 def fast_once():
-    """快速快照：只拉 running+queued（与 ETKN 任务中心 UI 同源同参），单请求级成本。"""
+    """快速快照：只拉 running+queued（与 OSM 任务中心 UI 同源同参），单请求级成本。"""
     today_prefix = _today_prefix()
     snap = {'healthy': False, 'active': {'tasks': 0, 'media': 0, 'by_kind': {}}, 'diag': {}}
     s, b = api_get('/api/health')
@@ -7005,7 +7858,7 @@ def fast_loop():
             _state['fast_error'] = None
         except Exception as e:
             _state['fast_error'] = f'{e}'[:200]
-        time.sleep(max(FAST_INTERVAL, 1))
+        time.sleep(max(FAST_INTERVAL, float(os.environ.get('FAST_MIN', '30')), 1))  # 2026-12-04 下限 30s：OSM 列表查询单次 ~25MB 临时文件，15s 一轮会把页缓存顶爆
 
 
 def poll_once():
@@ -7077,7 +7930,7 @@ def poll_once():
     _dw_ok = (_dayweek_cache['date'] == _today_prefix()[:10]
               and _dayweek_cache['day'] is not None)
     _dw_fresh = time.time() - _dayweek_cache['ts'] < 3600   # v2.8.17：fast 5 分钟一轮，1h 闸=宁显旧不显零
-    # v2.8.16 需求①：未识别口径=records unrecognized 的 total（累计，与 ETKN 界面同源；
+    # v2.8.16 需求①：未识别口径=records unrecognized 的 total（累计，与 OSM 界面同源；
     # per_page=1 轻量请求 0.1s；实测该状态下 total 可信：2263==12 页翻页实收）
     _s_ur, _b_ur = api_get('/api/p115/records?per_page=1&page=1&status=unrecognized')
     _ur_total = (_b_ur or {}).get('total') or 0 if _s_ur == 200 else None
@@ -7163,7 +8016,7 @@ def poll_once():
         _dayweek_cache['unrec_today'] = 0   # 0 点翻转：昨日日内值清零
     if _ur_today and _ur_today > (_dayweek_cache.get('unrec_today') or 0):
         _dayweek_cache['unrec_today'] = _ur_today
-    # v2.8.11：喂料转移失败（monitor 自身动作，ETKN 无任务记录）也进「今日失败」——
+    # v2.8.11：喂料转移失败（monitor 自身动作，OSM 无任务记录）也进「今日失败」——
     # 从推送史派生今日 feed_err 合成行（id=0、wf='feed' 不可重试；重启后随推送史清空）
     for ph in _push_hist:
         if ph.get('kind') != 'feed_err':
@@ -7171,7 +8024,7 @@ def poll_once():
         ts = ph.get('ts') or ''
         if ts[:10] != today_prefix[:10]:   # 同一天（ISO 前缀含 T00:00:00，不能直接 startswith）
             continue
-        t = (ph.get('text') or '').replace('⚠️ ETKN 告警 · ', '')
+        t = (ph.get('text') or '').replace('⚠️ OSM 告警 · ', '')
         snap['failed_today'].append({'id': 0, 'kind': '喂料', 'wf': 'feed',
                                      'title': t[:40], 'media': 0, 'bad_media': 0,
                                      'finished_at': ts})
@@ -7237,7 +8090,7 @@ color:#aebad0;margin-bottom:18px;font-family:ui-monospace,monospace}}
 #msg{{margin-top:14px;font-size:13px;min-height:18px}}
 .ok{{color:#3fb950}} .bad{{color:#f85149}}</style></head><body>
 <div class="card"><h1>✅ 确认整理下一批？</h1>
-<div class="sub">将触发 ETKN 原生「手动整理网盘文件」（与面板按钮同一接口）</div>
+<div class="sub">将触发 OSM 原生「手动整理网盘文件」（与面板按钮同一接口）</div>
 <div class="snap">当前队列快照：{snap}</div>
 <div class="btns">
 <form id="f" method="post" action="/trigger/organize" style="flex:1;display:contents">
@@ -7492,7 +8345,7 @@ class Handler(BaseHTTPRequestHandler):
                                   'status': x.get('status'), 'reason': (x.get('reason') or x.get('error') or '')[:120],
                                   'at': (x.get('processed_at') or x.get('created_at') or '')[:19]})
             items.sort(key=lambda x: x['at'], reverse=True)
-            # v2.8.16：累计未识别（与面板异常卡同源；ETKN 界面同口径）
+            # v2.8.16：累计未识别（与面板异常卡同源；OSM 界面同口径）
             _s_ur, _b_ur = api_get('/api/p115/records?per_page=1&page=1&status=unrecognized')
             _ur_all = (_b_ur or {}).get('total') or 0 if _s_ur == 200 else 0
             return self._send(200, json.dumps({'date': today_prefix, 'total': total or len(items),
@@ -7501,11 +8354,14 @@ class Handler(BaseHTTPRequestHandler):
                                                'items': items[:60]}, ensure_ascii=False).encode())
         if p == '/api/settings':
             return self._do_settings_get()
+        if p == '/api/patrol-status':      # v3.25.0 巡逻转移状态（前端 60 秒轮询也用 /api/settings 里的 patrol_state）
+            return self._send(200, json.dumps({'ok': True, 'state': _patrol_status_dict()},
+                                              ensure_ascii=False).encode())
         if p == '/api/push-history':
             return self._send(200, json.dumps({'items': list(_push_hist)},
                                               ensure_ascii=False).encode())
         if p == '/api/patch-check':
-            # v2.9.22 ETKN bind-mount 补丁自检：GET 只读内存状态（异步任务见 _patch_loop）
+            # v2.9.22 OSM bind-mount 补丁自检：GET 只读内存状态（异步任务见 _patch_loop）
             return self._send(200, json.dumps(_patch_job_state(),
                                               ensure_ascii=False).encode())
         if p == '/api/patch-rebase':
@@ -7580,7 +8436,7 @@ class Handler(BaseHTTPRequestHandler):
                 _days.append(_it)
             return self._send(200, json.dumps({'days': _days, 'today': _today},
                                               ensure_ascii=False).encode())
-        if p == '/api/mem-trend':          # v3.18.x：ETKN 内存趋势（读 mem-trend.log，近 N 小时）
+        if p == '/api/mem-trend':          # v3.18.x：OSM 内存趋势（读 mem-trend.log，近 N 小时）
             try:
                 _nh = int(urllib.parse.parse_qs(u.query).get('hours', ['24'])[0])
             except Exception:
@@ -7596,13 +8452,17 @@ class Handler(BaseHTTPRequestHandler):
                     _ln = _ln.strip()
                     if not _ln:
                         continue
-                    _m = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*?mem=(\d+)MB.*?running=(\d+).*?steps5m=(\d+)', _ln)
+                    _m = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*?mem=(\d+)MB(?:\s+ws=(\d+)MB)?.*?running=(\d+).*?steps5m=(\d+)', _ln)
                     if _m:
+                        _raw = int(_m.group(2))
+                        _ws = int(_m.group(3)) if _m.group(3) else _raw
                         _pts.append({
                             'ts': _m.group(1),
-                            'mem': int(_m.group(2)),
-                            'running': int(_m.group(3)),
-                            'steps5m': int(_m.group(4)),
+                            'mem': _ws,            # v3.24.6：与 docker stats 同口径（工作集=current-inactive_file）
+                            'mem_raw': _raw,       # cgroup memory.current（含页缓存），留作对照
+                            'legacy': not _m.group(3),   # True=旧采样（只有 current，口径不同）
+                            'running': int(_m.group(4)),
+                            'steps5m': int(_m.group(5)),
                         })
             except FileNotFoundError:
                 pass
@@ -7711,6 +8571,7 @@ class Handler(BaseHTTPRequestHandler):
                          'last_error': _qb_state.get('last_error') or '',
                          'last_counts': dict(_qb_state.get('last_counts') or {}),
                          'running': bool(_qb_state.get('running'))}
+        d['patrol_state'] = _patrol_status_dict()
         d['settings_path'] = SETTINGS_PATH
         if extra:
             d.update(extra)
@@ -7730,7 +8591,8 @@ class Handler(BaseHTTPRequestHandler):
         for k in ('push_enabled', 'feishu_enabled', 'alert_500_enabled', 'alert_speed_enabled',
                   'alert_backlog_enabled',
                   'alert_stall_enabled', 'stall_grace_enabled', 'alert_finish_enabled',
-                  'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'qb_enabled',
+                  'trigger_enabled', 'feed_enabled', 'xfer_enabled', 'dst_guard_enabled', 'qb_enabled',
+                  'patrol_enabled', 'patrol_del_after_ingest',
                   'mxfer_enabled', 'mxfer_audio_only', 'mxfer_auto_organize',
                   'mxfer_fixed_enabled',
                   'junk_sweep_enabled',
@@ -7754,6 +8616,8 @@ class Handler(BaseHTTPRequestHandler):
                       ('mxfer_organize_delay', 0), ('mxfer_queue_max', 1),
                       ('junk_sweep_min', 5),
                       ('qb_slots', 1), ('qb_interval_min', 1),
+                      ('patrol_interval_min', 0), ('patrol_min_size_mb', 0),
+                      ('patrol_batch_limit', 1),
                       ('loop_prepare_max', 2), ('loop_repeat_min', 10)):   # v3.18.9 空转阈值
             if k in b:
                 try:
@@ -7798,6 +8662,19 @@ class Handler(BaseHTTPRequestHandler):
                 SETTINGS['qb_pass'] = _qp
         if _qb_touched:
             _qb_state['next'] = 0.0      # 参数改了就重新起算，不必等旧周期走完
+        # v3.25.0 巡逻转移：路径类直写（空串=保持默认，不接受绝对空值覆盖）
+        _patrol_touched = any(k in b for k in ('patrol_enabled', 'patrol_interval_min',
+                                               'patrol_src_root', 'patrol_mount_root',
+                                               'patrol_stage_dir', 'patrol_tmp_dir',
+                                               'patrol_min_size_mb', 'patrol_batch_limit',
+                                               'patrol_tag', 'patrol_del_after_ingest'))
+        for _k in ('patrol_src_root', 'patrol_mount_root', 'patrol_stage_dir', 'patrol_tmp_dir'):
+            if _k in b and isinstance(b[_k], str) and b[_k].strip():
+                SETTINGS[_k] = b[_k].strip()
+        if 'patrol_tag' in b and isinstance(b['patrol_tag'], str):
+            SETTINGS['patrol_tag'] = b['patrol_tag'].strip()
+        if _patrol_touched:
+            _patrol_state['next'] = 0.0
         if 'cd2_dav_url' in b and isinstance(b['cd2_dav_url'], str):   # v2.8 CD2 WebDAV
             u = b['cd2_dav_url'].strip().rstrip('/')
             if u and (u.startswith('http://') or u.startswith('https://')):
@@ -7954,6 +8831,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny()
         if p == '/api/settings':
             return self._do_settings_post()
+        if p == '/api/probe-remedy/dry':   # v3.25.2 坏文件死循环补丁：只体检不动手
+            b = self._body() or {}
+            try:
+                rid = int((b or {}).get('run_id') or 0)
+            except Exception:
+                rid = 0
+            if not rid:
+                return self._send(400, json.dumps({'ok': False, 'err': 'run_id 必填'},
+                                                  ensure_ascii=False).encode())
+            names = _probe_failed_names(rid)
+            found = [{'name': n, 'path': _staging_find_path(n)} for n in names]
+            return self._send(200, json.dumps({'ok': True, 'run_id': rid, 'unrec': _unrecog_dir(),
+                                               'staging': SETTINGS.get('feed_dst_dir'),
+                                               'found': found}, ensure_ascii=False).encode())
+        if p == '/api/probe-remedy/run':   # v3.25.2 手动/验证触发：body {run_id, names?, cancel?, move?}
+            b = self._body() or {}
+            try:
+                rid = int((b or {}).get('run_id') or 0)
+            except Exception:
+                rid = 0
+            if not rid:
+                return self._send(400, json.dumps({'ok': False, 'err': 'run_id 必填'},
+                                                  ensure_ascii=False).encode())
+            names = b.get('names') if isinstance(b.get('names'), list) else None
+            if names is not None:
+                names = [str(x).strip() for x in names if str(x).strip()][:20]
+            r = _probe_remedy_exec(rid, 0, 0, cancel=bool(b.get('cancel', True)),
+                                   names=names, move=bool(b.get('move', True)))
+            return self._send(200, json.dumps(r, ensure_ascii=False).encode())
         # ---------------- v3.20.0 链路监控（RN/103）----------------
         if p == '/api/vps/config':
             b = self._body() or {}
@@ -8243,6 +9149,20 @@ class Handler(BaseHTTPRequestHandler):
                     print('[qb-run] 异常：%s: %s' % (type(e).__name__, e), flush=True)
             threading.Thread(target=_wq, daemon=True).start()
             return self._send(200, json.dumps({'ok': True, 'msg': '已开始轮换，状态行会显示结果'}, ensure_ascii=False).encode())
+        if p in ('/api/patrol-run', '/api/patrol-run-now'):   # v3.25.0：巡逻转移「立即一趟」
+            c = _patrol_cfg()
+            if not c['qb_host'] or not c['qb_user']:
+                return self._send(200, json.dumps({'ok': False, 'err': '请先填写 qB 地址与账号'}, ensure_ascii=False).encode())
+            if _patrol_state.get('running'):
+                return self._send(200, json.dumps({'ok': False, 'err': '上一轮巡逻还在进行中'}, ensure_ascii=False).encode())
+            def _wp():
+                try:
+                    _patrol_once(force=True)
+                except Exception as e:
+                    _patrol_state['last_status'] = 'error'
+                    print('[patrol-run] 异常：%s: %s' % (type(e).__name__, e), flush=True)
+            threading.Thread(target=_wp, daemon=True).start()
+            return self._send(200, json.dumps({'ok': True, 'msg': '已开始巡逻转移，状态行会显示结果'}, ensure_ascii=False).encode())
         if p == '/api/wecom-menu':        # v2.9.5：一键下发/覆盖自定义菜单
             ok, msg = wecom_menu_apply()
             return self._send(200, json.dumps({'ok': ok, 'msg': msg,
@@ -8274,10 +9194,10 @@ class Handler(BaseHTTPRequestHandler):
             d['started'] = started        # False = 已有任务在跑（连点去重）
             return self._send(200, json.dumps(d, ensure_ascii=False).encode())
         if p == '/api/patch-check':
-            # 2026-12-03：ETKN 已迁到 OSM（Go 重写），20 条 Python 补丁与 43 项自检全部失效，
+            # 2026-12-03：OSM 已迁到 OSM（Go 重写），20 条 Python 补丁与 43 项自检全部失效，
             # 这里直接拒绝，避免面板按钮把 obsoleted 的检查/修复跑到现网容器上。
             return self._send(409, json.dumps({'ok': False, 'obsolete': True,
-                'msg': 'ETKN 已升级为 OSM（Go 版），Python 补丁体系停用，自检不再适用'},
+                'msg': 'OSM 已升级为 OSM（Go 版），Python 补丁体系停用，自检不再适用'},
                 ensure_ascii=False).encode())
             d = _patch_job_state()
             d['started'] = started
@@ -8382,7 +9302,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             # v2.9.33：把结果**推回微信**——用户从微信消息点进来，只看到网页反馈会以为「没反应」
-            # （实际踩到：任务已成功下发到 ETKN，但微信应用里一条回执都没有）。
+            # （实际踩到：任务已成功下发到 OSM，但微信应用里一条回执都没有）。
             try:
                 _tt = ETKN_TASK_WHITELIST.get(tkey) or tkey
                 _cat, _tup = _find_cat_of(tkey)
@@ -8403,7 +9323,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(s if s > 0 else 502, json.dumps(
                 {'etkn_status': s, 'etkn_body': b}, ensure_ascii=False).encode())
         if p == '/api/run-task/organize-p115':
-            # 原样转发 ETKN 原生「手动整理网盘文件」运行接口（参数取自历史运行形态）
+            # 原样转发 OSM 原生「手动整理网盘文件」运行接口（参数取自历史运行形态）
             payload = {'parameters': {'trigger': 'telegram', 'task_key': 'organize-p115',
                                       'module_key': 'p115_organize', 'handoff_mode': 'independent'}}
             s, b = _post_organize_p115(payload)
@@ -8521,9 +9441,9 @@ def main():
               flush=True)
     _warmup_from_cache()
     _wecom_last_load()   # v3.18.1：恢复最近一次企微发送结果（重启前写盘）
-    # v2.9.30：EM 启动时对齐一次 ETKN 任务目录（用户明确要求：只随启动跟随，不做定时跟随）。
+    # v2.9.30：EM 启动时对齐一次 OSM 任务目录（用户明确要求：只随启动跟随，不做定时跟随）。
     # 放在各轮询线程 / HTTP 服务之前完成——启动即带最新目录，面板与企微菜单三处同步。
-    # 拉不到 ETKN 时回退上次落盘缓存，再不行沿用静态白名单（绝不因跟随失败而起不来）。
+    # 拉不到 OSM 时回退上次落盘缓存，再不行沿用静态白名单（绝不因跟随失败而起不来）。
     try:
         refresh_task_catalog_cache()
         _menu_update_task_buttons()
@@ -8541,6 +9461,7 @@ def main():
     threading.Thread(target=_music_finish_loop, daemon=True).start()
     threading.Thread(target=_junk_loop, daemon=True).start()          # v3.23.2 待整理目录残留清理  # v3.22.5 音乐整理完成监听（全局队列归零即收尾）
     threading.Thread(target=_qb_loop, daemon=True).start()          # v3.19.0 qB 队列轮换（内置）
+    threading.Thread(target=_patrol_loop, daemon=True).start()      # v3.25.0 巡逻转移（内置）
     try:                                                            # v3.20.0 链路监控（RN/103）
         import vps_monitor as _vpsmod
 
@@ -8554,7 +9475,7 @@ def main():
         _vpsmod.start_thread(lambda: SETTINGS, alert=_vps_alert)
     except Exception as e:
         print('[vps] 启动失败：%s: %s' % (type(e).__name__, e), flush=True)
-    threading.Thread(target=_patch_loop, daemon=True).start()   # v2.9.22 ETKN bind-mount 补丁自检（默认 1h）
+    threading.Thread(target=_patch_loop, daemon=True).start()   # v2.9.22 OSM bind-mount 补丁自检（默认 1h）
     port = int(os.environ.get('MONITOR_PORT', '8620'))
     srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     print(f'etkn-monitor {VERSION}，端口 {port}，快轮询 {FAST_INTERVAL}s（活跃队列）/'

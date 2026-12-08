@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>ETKN 监控</title>
+<title>OM 监控</title>
 <script>
 /* 防闪烁：渲染前先读主题（键 etkn_monitor_theme，兼容旧键 etknmon_theme；未设置默认深色） */
 try{
@@ -13,7 +13,7 @@ try{
 </script>
 <style>
 /* ===================================================================
-   ETKN 监控 · 界面 v3.24.4 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
+   OSM 监控 · 界面 v3.24.1 —— 补丁自检弹窗手机端可滚动 + 修复按钮置顶（Hermes 2026-10-25）
    —— 视觉层全部重做：极光背景 / 玻璃拟态 / 光晕 / 层级与动效。
    —— 契约不变：保留全部类名，且保留 JS 直接引用的 CSS 变量
       （--acc --bad --ok --warn --sub --dim --toast-*-{bg,tx,bd}）。
@@ -542,7 +542,7 @@ html[data-theme="light"] .card::after{
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 <div class="grain" aria-hidden="true"></div>
-<div class="hdr"><h1>ETKN 监控 <span class="tag" id="roTag">v3.18.0</span></h1><span class="updated" id="updated">连接中…</span><span class="hdrbtns"><button class="act" id="btnCfg" onclick="openCfg()" style="min-width:44px">⚙️</button><button class="act" id="btnTheme" onclick="toggleTheme()" style="min-width:44px">🌓</button></span></div>
+<div class="hdr"><h1>OM 监控 <span class="tag" id="roTag">v3.18.0</span></h1><span class="updated" id="updated">连接中…</span><span class="hdrbtns"><button class="act" id="btnCfg" onclick="openCfg()" style="min-width:44px">⚙️</button><button class="act" id="btnTheme" onclick="toggleTheme()" style="min-width:44px">🌓</button></span></div>
 <div id="jamBar" style="display:none;background:var(--toast-warn-bg);color:var(--toast-warn-tx);border:1px solid var(--toast-warn-bd);border-radius:9px;padding:7px 12px;font-size:12px;margin-bottom:10px"></div>
 <div class="tabs compact">
 <button id="tab1" class="on" onclick="sw(1)">入库进度</button>
@@ -559,7 +559,7 @@ html[data-theme="light"] .card::after{
     <div class="duo">
     <div class="card"><div class="k">分类队列（媒体·任务）</div><div id="kQ" style="margin-top:6px">-</div></div>
     <div class="card"><div class="k">手动操作</div>
-      <div class="ops"><span class="opsl" id="opsLast1"></span><span class="opsr"><button class="act" id="btnOrg1" onclick="mOpen('手动整理网盘文件','调用 ETKN 原生功能：扫描 115 待整理目录并按现有规则识别整理。<br><br>提交后任务进入 ETKN 队列，可随时在 ETKN 任务中心取消。',()=>runTask('organize-p115',['btnOrg1'],'提交中…','手动整理网盘文件'))">手动整理网盘文件</button><button class="act" id="btnSp1" onclick="runSpeedtest()">开始测速</button><button class="act lnk" id="btnPurge1" onclick="purgeRegister()">清空共享登记积压</button><button class="act lnk" onclick="patchCheck()">补丁自检</button><button class="act lnk" onclick="openEtknSite()">打开 ETKN 原站 ↗</button></span></div>
+      <div class="ops"><span class="opsl" id="opsLast1"></span><span class="opsr"><button class="act" id="btnOrg1" onclick="mOpen('手动整理网盘文件','调用 OSM 原生功能：扫描 115 待整理目录并按现有规则识别整理。<br><br>提交后任务进入 OSM 队列，可随时在 OSM 任务中心取消。',()=>runTask('organize-p115',['btnOrg1'],'提交中…','手动整理网盘文件'))">手动整理网盘文件</button><button class="act" id="btnSp1" onclick="runSpeedtest()">开始测速</button><button class="act" id="btnPatrol1" onclick="patrolRun()">立即巡逻转移</button><button class="act lnk" id="btnPurge1" onclick="purgeRegister()">清空共享登记积压</button><button class="act lnk" onclick="openEtknSite()">打开 OSM 原站 ↗</button></span></div>
     </div>
     </div>
     <div class="card w"><div class="k">测速结果</div><div id="kSp" style="margin-top:6px"></div></div>
@@ -577,7 +577,7 @@ html[data-theme="light"] .card::after{
     <div class="card w" id="taskCenter2"></div>
       <div class="card w"><div class="k">今日失败/部分失败任务</div>
       <div class="twrap flist"><table id="tFail"><thead><tr><th>#</th><th>类型</th><th>标题</th><th class="num">异常媒体</th><th class="num">时间</th><th class="num">操作</th></tr></thead><tbody></tbody></table></div>
-      <div class="sub" style="margin-top:4px">重试仅对刮削入库类开放（ETKN 官方白名单）；其他类型官方不支持（409）</div>
+      <div class="sub" style="margin-top:4px">重试仅对刮削入库类开放（OSM 官方白名单）；其他类型官方不支持（409）</div>
     </div>
     <div class="card w"><div class="k">推送历史</div>
       <div class="twrap flist"><table id="tPush"><thead><tr><th>时间</th><th>类型</th><th>内容</th><th class="num">结果</th></tr></thead><tbody></tbody></table></div>
@@ -589,7 +589,7 @@ html[data-theme="light"] .card::after{
     </div>
   </div>
 </div>
-<div class="hint">数据来源 ETKN · 轮询自动刷新 · 手动操作仅测速/重试/整理</div>
+<div class="hint">数据来源 OSM · 轮询自动刷新 · 手动操作仅测速/重试/整理</div>
 
 <div id="page3" class="page accent3" style="display:none">
   <div class="grid">
@@ -647,7 +647,7 @@ html[data-theme="light"] .card::after{
         <div class="setgroup" data-g="4" onclick="tglGroup(this)">【喂料】<span class="tgl">▶</span></div>
         <div class="setrow"><label>自动喂料<span class="why">清空提醒后自动分批转移，经 CD2 WebDAV 通道</span></label><label class="switch"><input type="checkbox" id="cfgFeed"><span class="slider"></span></label></div>
         <div class="setrow"><label>原文件夹（115）<span class="why">CD2 WebDAV 路径，要搬走的文件/文件夹放这里</span></label><input type="text" id="cfgFeedSrc" style="max-width:340px" placeholder="/115/自动整理入库"></div>
-        <div class="setrow"><label>目标文件夹（115）<span class="why">CD2 WebDAV 路径，转移目的地</span></label><input type="text" id="cfgFeedDst" style="max-width:340px" placeholder="/115/媒体库-ETKN/待整理目录"></div>
+        <div class="setrow"><label>目标文件夹（115）<span class="why">CD2 WebDAV 路径，转移目的地</span></label><input type="text" id="cfgFeedDst" style="max-width:340px" placeholder="/115/媒体库-OSM/待整理目录"></div>
         <div class="setrow"><label>每次转移总数<span class="why">文件夹 + 文件合计计数（例：3 个文件夹 + 4 个文件 = 7）</span></label><div class="setbox"><input type="number" id="cfgFeedLim" min="1" style="max-width:120px"><span class="sub">项 / 批</span></div></div>
         <div class="setrow"><label>喂料静置保护<span class="why">最近 N 秒内还在变动的夹/文件本轮不搬，防搬半截（0=关）</span></label><input type="number" id="cfgFeedSettle" min="0" style="max-width:120px"></div>
         <div class="setrow"><label>待整理目录守卫<span class="why">有人直接往待整理目录丢文件时自动触发整理（兜底）</span></label><label class="switch"><input type="checkbox" id="cfgDstGuard"><span class="slider"></span></label></div>
@@ -668,7 +668,7 @@ html[data-theme="light"] .card::after{
         <div class="setgroup" data-g="44" onclick="tglGroup(this)">【音乐定时转移】（音乐走「音乐整理」，与视频转移完全分开）<span class="tgl">▶</span></div>
         <div class="setrow"><label>音乐转移开关<span class="why">只管本组；源目录→待整理目录，与【定时转移】【喂料】互不共用参数</span></label><label class="switch"><input type="checkbox" id="cfgMXOn"><span class="slider"></span></label></div>
         <div class="setrow"><label>音乐原文件夹（115）<span class="why">CD2 WebDAV 路径，专门放待整理的音乐专辑（别和视频源目录共用）</span></label><input type="text" id="cfgMXSrc" style="max-width:340px" placeholder="/115/待整理音乐"></div>
-        <div class="setrow"><label>音乐目标文件夹（115）<span class="why">必须是 ETKN 的「待整理目录」——音乐整理只认这里</span></label><input type="text" id="cfgMXDst" style="max-width:340px" placeholder="/115/媒体库-ETKN/待整理目录"></div>
+        <div class="setrow"><label>音乐目标文件夹（115）<span class="why">必须是 OSM 的「待整理目录」——音乐整理只认这里</span></label><input type="text" id="cfgMXDst" style="max-width:340px" placeholder="/115/媒体库-OSM/待整理目录"></div>
         <div class="setrow"><label>每次转移数量<span class="why">文件夹 + 文件合计（例：3 个专辑夹 + 1 个 cue = 4）</span></label><div class="setbox"><input type="number" id="cfgMXBatch" min="1" style="max-width:120px"><span class="sub">项 / 批</span></div></div>
         <div class="setrow"><label>固定时间转移<span class="why">开＝每隔 N 分钟硬搬一批（不看整理是否跑完）；关＝按批跟整理走（搬一批→等整理全部结束→再搬下一批，推荐）</span></label><label class="switch"><input type="checkbox" id="cfgMXFixed"><span class="slider"></span></label></div>
         <div class="setrow"><label>整理结束后等几秒再搬<span class="why">仅在「跟随音乐整理结束」时生效：整理一结束就推送结果，然后按这个秒数搬下一批</span></label><div class="setbox"><input type="number" id="cfgMXDelay" min="0" max="600" style="max-width:120px"><span class="sub">秒</span></div></div>
@@ -677,7 +677,7 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>搬完自动触发音乐整理<span class="why">强烈建议开：不触发的话音频躺在待整理目录，视频整理一跑会被当「非视频」移入未识别并删根</span></label><label class="switch"><input type="checkbox" id="cfgMXAuto"><span class="slider"></span></label></div>
         <div class="setrow"><label>静置保护<span class="why">最近 N 秒内还在变动的条目本轮不搬，防搬半截（0=关）</span></label><input type="number" id="cfgMXSettle" min="0" style="max-width:120px"></div>
         <div class="setrow"><label>搬完等几秒再整理<span class="why">115 移动是异步的，等列表稳定再触发，避免「源文件已消失/已变化」（推荐 20）</span></label><input type="number" id="cfgMXOrgDelay" min="0" max="300" style="max-width:120px"></div>
-        <div class="setrow"><label>队列上限<span class="why">ETKN 里音乐整理运行+排队超过这个数就先不搬，防边扫边搬（推荐 5）</span></label><input type="number" id="cfgMXQMax" min="1" style="max-width:120px"></div>
+        <div class="setrow"><label>队列上限<span class="why">OSM 里音乐整理运行+排队超过这个数就先不搬，防边扫边搬（推荐 5）</span></label><input type="number" id="cfgMXQMax" min="1" style="max-width:120px"></div>
         <div class="setrow"><label>音乐转移状态<span class="why">最近一次结果 / 下一轮时间 / 音乐整理是否已接上</span></label><div id="mxferStat" class="sub" style="text-align:right">—</div></div>
         <div class="setgroup" data-g="42" onclick="tglGroup(this)">【qB 队列轮换】<span class="tgl">▶</span></div>
         <div class="setrow"><label>轮换开关<span class="why">开启后按间隔自动让出死种、补满槽位；只动本功能停掉的种子（带 AUTO_RETRY 标签），手动停的不碰</span></label><label class="switch"><input type="checkbox" id="cfgQOn"><span class="slider"></span></label></div>
@@ -686,6 +686,15 @@ html[data-theme="light"] .card::after{
         <div class="setrow"><label>下载槽位个数<span class="why">同时下载的种子数（写入 qB「最大活动下载数」）</span></label><div class="setbox"><input type="number" id="cfgQSlots" min="1" max="200" style="max-width:120px"><span class="sub">个</span></div></div>
         <div class="setrow"><label>轮换间隔<span class="why">每 N 分钟检查一轮：长时间没速度的让位，空出来的槽补新种子</span></label><div class="setbox"><input type="number" id="cfgQIv" min="1" max="1440" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnQbRun" onclick="qbRunNow()">立即轮换一次</button></div></div>
         <div class="setrow"><label>轮换状态<span class="why">最近一轮结果 / 下一轮时间</span></label><div id="qbStat" class="sub" style="text-align:right">—</div></div>
+        <div class="setgroup" data-g="45" onclick="tglGroup(this)">【巡逻转移】（qB 已完成种 → 115 待整理 → 触发整理 → 入库后删种清本地）<span class="tgl">▶</span></div>
+        <div class="setrow"><label>巡逻开关<span class="why">开启后按间隔自动巡逻；只认带指定标签（默认 osm）且进度 100% 的种子</span></label><label class="switch"><input type="checkbox" id="cfgPOn"><span class="slider"></span></label></div>
+        <div class="setrow"><label>巡逻间隔<span class="why">每 N 分钟巡逻一次（0=不定时，只能手动点）</span></label><div class="setbox"><input type="number" id="cfgPIv" min="0" max="1440" style="max-width:120px"><span class="sub">分钟</span><button class="act" id="btnPatrol1" onclick="patrolRun()">立即巡逻转移</button></div></div>
+        <div class="setrow"><label>每轮最多搬<span class="why">按体积从小到大挑，防止一口气搬爆盘</span></label><div class="setbox"><input type="number" id="cfgPBatch" min="1" max="20" style="max-width:100px"><span class="sub">个</span></div></div>
+        <div class="setrow"><label>最小体积<span class="why">小于这个体积的种不搬（MB，防小样/字幕包）</span></label><div class="setbox"><input type="number" id="cfgPMin" min="0" style="max-width:110px"><span class="sub">MB</span></div></div>
+        <div class="setrow"><label>识别标签<span class="why">只搬 qB 里带这个标签的种（OSM 推的种默认带 osm）</span></label><input type="text" id="cfgPTag" style="max-width:200px" placeholder="osm"></div>
+        <div class="setrow"><label>入库后删种删本地<span class="why">开=文件在待整理目录消失（整理已挪走）后自动删种并删本地文件</span></label><label class="switch"><input type="checkbox" id="cfgPDel"><span class="slider"></span></label></div>
+        <div class="setrow"><label>路径<span class="why">qB 下载目录（容器视角）/ 115 挂载根（容器视角）/ 待整理目录 / 临时目录（115 视角）</span></label><div class="setbox"><input type="text" id="cfgPSrc" style="max-width:150px" placeholder="/media3/qb"><input type="text" id="cfgPMnt" style="max-width:130px" placeholder="/cloud115"><input type="text" id="cfgPStage" style="max-width:210px" placeholder="/媒体库-OSM/待整理目录"><input type="text" id="cfgPTmp" style="max-width:170px" placeholder="/OSM临时目录"></div></div>
+        <div class="setrow"><label>巡逻状态<span class="why">最近一轮结果 / 下一轮时间 / 正在搬什么</span></label><div id="patrolStat" class="sub" style="text-align:right">—</div></div>
         <div class="setgroup" data-g="43" onclick="tglGroup(this)">【链路监控 / 带宽档位】（RN / 103）<span class="tgl">▶</span></div>
         <div class="setrow"><label>链路监控开关<span class="why">定时 SSH 采集各 VPS 的负载/内存/磁盘/服务/连接数/流量</span></label><label class="switch"><input type="checkbox" id="cfgVOn"><span class="slider"></span></label></div>
         <div class="setrow"><label>定时 A/B 开关<span class="why">到窗口点自动测一轮档位（200/300/400/500），只测不改</span></label><label class="switch"><input type="checkbox" id="cfgVAb"><span class="slider"></span></label></div>
@@ -743,7 +752,7 @@ html[data-theme="light"] .card::after{
           &nbsp;<a href="#" style="color:var(--acc);text-decoration:none" onclick="loadMemTrend(72);return false">3天</a>
         </span>
       </div>
-      <div class="sub" style="margin:2px 0 8px">ETKN 容器内存（cgroup memory.current）；颜色：<span style="color:var(--ok)">绿</span>&lt;4GB &nbsp;<span style="color:var(--warn)">黄</span>4-8GB &nbsp;<span style="color:var(--bad)">红</span>&gt;8GB</div>
+      <div class="sub" style="margin:2px 0 8px">OSM 容器内存（扣除页缓存的工作集，与 docker/飞牛面板同口径）；颜色：<span style="color:var(--ok)">绿</span>&lt;4GB &nbsp;<span style="color:var(--warn)">黄</span>4-8GB &nbsp;<span style="color:var(--bad)">红</span>&gt;8GB</div>
       <div id="memTrendBox" style="min-height:80px">加载中…</div>
     </div>
   </div>
@@ -826,8 +835,11 @@ async function loadMemTrend(h){
   box.innerHTML='加载中…';
   try{
     const d=await (await fetch('/api/mem-trend?hours='+_memTrendHours,{cache:'no-store'})).json();
-    const pts=(d.points||[]);
-    if(!pts.length){box.innerHTML='<div class="sub">暂无数据（mem-trend.log 未生成）</div>';return;}
+    const allPts=(d.points||[]);
+    /* v3.24.6：旧采样只有 cgroup 总量（含页缓存），与工作集口径混画会读成「虚高」，一律不参与绘图 */
+    const pts=allPts.filter(x=>!x.legacy);
+    const hidden=allPts.length-pts.length;
+    if(!pts.length){box.innerHTML='<div class="sub">新口径（工作集）刚启用，采样累积中；旧口径采样已隐藏</div>';return;}
     // 固定坐标系，用 viewBox 自动缩放
     const PL=44,PR=8,PT=8,PB=20, CW=600,CH=100;
     const VW=CW+PL+PR, VH=CH+PT+PB;
@@ -879,6 +891,7 @@ async function loadMemTrend(h){
       <span>峰值 <b>${Math.max(...pts.map(x=>x.mem))}MB</b></span>
       <span>当前 <b style="color:${mc(last.mem)}">${last.mem}MB</b></span>
       <span>采样 ${(last.ts||'').slice(11,16)}</span>
+      ${hidden?'<span>已隐藏旧口径 '+hidden+' 点（含页缓存）</span>':''}
       <span><span style="display:inline-block;width:8px;height:8px;background:var(--acc);border-radius:2px;vertical-align:middle;margin-right:2px"></span>running 任务</span>
     </div>`;
   }catch(e){box.innerHTML='<div class="sub bad">加载失败：'+String(e).slice(0,60)+'</div>';}
@@ -912,7 +925,7 @@ const RETRYABLE_WF = new Set(['batch_ingest']);
 function canRetry(x){ return RETRYABLE_WF.has(x.wf || ''); }
 async function retryTask(id,title){
   mOpen('重试任务 #'+id,
-    `标题：${title||'-'}<br>将调用 ETKN 官方重试接口，只重跑该任务的失败部分；成功后自动进 ETKN 队列。`,
+    `标题：${title||'-'}<br>将调用 OSM 官方重试接口，只重跑该任务的失败部分；成功后自动进 OSM 队列。`,
     ()=>doRetry(id));
 }
 async function doRetry(id){
@@ -920,12 +933,12 @@ async function doRetry(id){
     const r=await fetch('/api/retry/'+id,{method:'POST'});
     const b=await r.json();
     if(r.ok&&(b.etkn_status===200||b.etkn_status===201)){
-      toast('已提交，任务 #'+id+' 进入 ETKN 队列','ok');
+      toast('已提交，任务 #'+id+' 进入 OSM 队列','ok');
       refresh();
     }else{
       const msg=(b.etkn_body&&b.etkn_body.detail)?b.etkn_body.detail
         :(typeof b.etkn_body==='string'?b.etkn_body:JSON.stringify(b.etkn_body||b));
-      toast('ETKN 拒绝（状态 '+b.etkn_status+'）：'+msg,'bad');
+      toast('OSM 拒绝（状态 '+b.etkn_status+'）：'+msg,'bad');
     }
   }catch(e){toast('请求失败：'+String(e).slice(0,80),'bad');}
 }
@@ -944,10 +957,11 @@ function msTxt(v){return v==null?'<span class="sub">—</span>':v+'ms';}
    目标对照实测：均 0.3~0.8ms 回 200，发数据后才 RST），真正的回源建连发生在那之后、
    天然并进握手。合成一列后每格都是真数，不再出现恒 0 或恒 — 的格子。 */
 function connTls(x){const t=x.tcp_ms, l=x.tls_ms;if(t==null&&l==null)return null;return (t||0)+(l||0);}
-const VIA_ZH={'proxy·ETKN':'ETKN','proxy·ETKN 试算':'ETKN 试算','direct·软路由':'软路由',
-  'proxy·指定':'指定','direct·ETKN no_proxy':'直连','direct':'直连'};
-/* 只在非 ETKN 口径时打标签：ETKN 是常态，不加噪 */
-function viaTxt(v){const z=VIA_ZH[v]||v||'';return z==='ETKN'?'':z;}
+const VIA_ZH={'proxy·OSM':'OSM','proxy·OSM 试算':'OSM 试算','direct·软路由':'软路由',
+  'proxy·指定':'指定','direct·OSM no_proxy':'直连','direct':'直连',
+  'proxy·ETKN':'OSM','proxy·ETKN 试算':'OSM 试算','direct·ETKN no_proxy':'直连'};
+/* 只在非 OSM 口径时打标签：OSM 是常态，不加噪 */
+function viaTxt(v){const z=VIA_ZH[v]||v||'';return z==='OSM'?'':z;}
 /* v2.9.2.10 配色放宽：原来 800/1500 两档太严，境外目标常年 1500~2400ms → 整列标红太扎眼。
    现在红色只在超过告警阈值（后端 settings.speed_threshold_ms，默认 5000ms）时出现。
    注意：这里刻意用常量而非读后端阈值——spRow 是纯渲染函数、拿不到 settings；
@@ -968,7 +982,7 @@ function spRow(x){
   }
   return `<tr class="${okk?'':'row-bad'}"><td>${dot}${nm}</td><td class="num"><div class="spline"><span class="lbl">建连+握手</span><span class="spval">${msTxt(connTls(x))}</span></div></td><td class="num"><div class="spline"><span class="lbl">首字节</span><span class="spval">${msTxt(x.http_ms)}</span></div></td><td class="num"><div class="spline"><span class="lbl">总耗时</span><span class="spval ${spdCls(x.total_ms??9999)}">${x.total_ms}ms</span></div></td><td>${stc}</td></tr>`;
 }
-/* v3.18.22：ETKN 自己的口径——它说中心连上了没、签名在线没，才是第一手结论 */
+/* v3.18.22：OSM 自己的口径——它说中心连上了没、签名在线没，才是第一手结论 */
 function spSelfHtml(s){
   if(!s)return '';
   const c=s.center||{};
@@ -988,7 +1002,7 @@ function spSelfHtml(s){
   const _lv=(s.level==='ok'||s.level==='warn'||s.level==='error')?s.level:(s.ok?'ok':'error');
   return `<div class="sub" style="margin:6px 0 6px;line-height:1.6">`
     +`<span class="dot" style="background:var(--${_lv==='ok'?'ok':_lv==='warn'?'warn':'bad'})"></span>`
-    +`<b>ETKN 自身：${esc(s.verdict||'')}</b>　${parts.join(' · ')}</div>`;
+    +`<b>OSM 自身：${esc(s.verdict||'')}</b>　${parts.join(' · ')}</div>`;
 }
 /* v2.9.2.11：把「一轮结果的完整卡片 HTML」抽出来，手动测速与首屏回填共用。
    net/deps 可显式传入——/api/speed-history 的单条记录里没有这两个字段（在响应顶层）。 */
@@ -997,7 +1011,7 @@ function spRoundHtml(b,net,deps){
   return `<div class="sub" style="margin-bottom:4px">测于 ${(b.ts||'').slice(11,16)}${spNet(net)}${spDeps(deps)}</div>`+
     spSelfHtml(b.etkn_self)+
     `<div class="twrap"><table class="sptab"><thead><tr><th>域名</th><th class="num">建连+握手</th><th class="num">首字节</th><th class="num">总耗时</th><th>状态</th></tr></thead><tbody>${(b.results||[]).map(spRow).join('')}</tbody></table></div>`+
-    `<div class="sub" style="margin-top:4px">「建连+握手」= 从发出请求到连接就绪。ETKN 口径下目标是代理侧回源建连（sing-box 对 CONNECT 乐观秒回 200，客户端测不到目标 TCP 建连，已用不可达目标对照实验证明），所以这一格天然含回源；软路由口径下则含到目标的真实 TCP。「首字节」= 服务器处理+回传，「总耗时」= 全流程。带「WS 路径」的目标打的是真正的 WebSocket 升级握手（101=通、403=身份被拒、404=走错出口），不是 GET /。</div>`;
+    `<div class="sub" style="margin-top:4px">「建连+握手」= 从发出请求到连接就绪。OSM 口径下目标是代理侧回源建连（sing-box 对 CONNECT 乐观秒回 200，客户端测不到目标 TCP 建连，已用不可达目标对照实验证明），所以这一格天然含回源；软路由口径下则含到目标的真实 TCP。「首字节」= 服务器处理+回传，「总耗时」= 全流程。带「WS 路径」的目标打的是真正的 WebSocket 升级握手（101=通、403=身份被拒、404=走错出口），不是 GET /。</div>`;
 }
 async function runSpeedtest(){
   if(spBusy)return; spBusy=true;
@@ -1072,7 +1086,7 @@ async function purgeRegister(){
     });
 }
 
-/* v2.9.22 ETKN bind-mount 补丁自检（更新镜像后必查）。
+/* v2.9.22 OSM bind-mount 补丁自检（更新镜像后必查）。
    面板走 EdgeOne CDN（源站 15s 超时），所以自检是异步任务：POST 只负责开跑，
    这里再轮询 GET 取结果。检查项见宿主脚本 scripts/etkn-patch-check.sh。 */
 /* v3.18.12 一键修复：自动 rebase shared_pool.py 补丁到当前镜像 */
@@ -1092,7 +1106,7 @@ async function patchRebase(){
       tries++;
     } while(d.running && tries<240);
     if(d.ok===true){
-      toast('✅ 补丁已自动修复，ETKN 已重启','ok');
+      toast('✅ 补丁已自动修复，OSM 已重启','ok');
       opsStamp('补丁修复', true);
       // 自动触发一次补丁自检刷新状态
       setTimeout(()=>patchCheck(),3000);
@@ -1115,7 +1129,12 @@ async function patchCheck(){
   if(patchBusy) return;
   patchBusy = true;
   try{
-    await fetch('/api/patch-check',{method:'POST'});
+    const pre = await fetch('/api/patch-check',{method:'POST'});
+    if(pre.status===409){
+      const j = await pre.json().catch(()=>({}));
+      toast(j.msg||'补丁自检已停用（OSM/Go 版无 Python 补丁体系）','info');
+      return;
+    }
     let d = {}, tries = 0;
     do{
       await new Promise(s=>setTimeout(s, 1500));
@@ -1153,7 +1172,7 @@ async function patchCheck(){
               + `</details>`
             : '')
         + '</div>';
-      mOpen(bad.length?`补丁自检 · ${bad.length} 项未通过`:'ETKN 补丁自检', html);
+      mOpen(bad.length?`补丁自检 · ${bad.length} 项未通过`:'OSM 补丁自检', html);
       if(bad.length){ toast(`补丁自检有问题：${bad.length} 项`,'warn'); opsStamp('补丁自检', false); }
       else { toast('补丁自检通过：全部正常','ok'); opsStamp('补丁自检', true); }
     }
@@ -1168,8 +1187,12 @@ function opsStamp(name,ok=true){
   document.querySelectorAll('[id^=opsLast]').forEach(el=>{el.textContent=txt;});
   try{localStorage.setItem('em_ops_last',txt);}catch(e){}
 }
-try{const _ol=localStorage.getItem('em_ops_last');if(_ol){['opsLast1'].forEach(id=>{const el=document.getElementById(id);if(el)el.textContent=_ol;});}}catch(e){}
-/* v2.9.8 任务中心：ETKN 原生任务一键触发（与企微菜单「任务中心」同源）。
+try{let _ol=localStorage.getItem('em_ops_last');
+  /* 2026-12-05：补丁自检按钮已移除（OSM/Go 版无 Python 补丁体系），旧浏览器里残留的
+     「❌ 补丁自检」时间戳会一直挂在手动操作行上，这里清掉。 */
+  if(_ol && _ol.indexOf('补丁自检')>=0){localStorage.removeItem('em_ops_last');_ol=null;}
+  if(_ol){['opsLast1'].forEach(id=>{const el=document.getElementById(id);if(el)el.textContent=_ol;});}}catch(e){}
+/* v2.9.8 任务中心：OSM 原生任务一键触发（与企微菜单「任务中心」同源）。
    两个页面各渲染一份，按钮 id 带页号避免重复。 */
 const TASK_CATALOG=[];   /* v2.9.10：由 /api/task-catalog 填充（与企微菜单同一份目录） */
 const TC_OPEN=new Set(); /* v2.9.15：抽屉展开状态（重渲染后保持） */
@@ -1182,9 +1205,9 @@ function tcToggle(key){
 function renderTaskCenter(){
   [1,2].forEach(n=>{
     const host=document.getElementById('taskCenter'+n); if(!host)return;
-    if(!TASK_CATALOG.length){ host.innerHTML='<div class="k">任务中心（ETKN 原生任务）</div>'+
+    if(!TASK_CATALOG.length){ host.innerHTML='<div class="k">任务中心（OSM 原生任务）</div>'+
       '<div class="sub">加载中…</div>'; return; }
-    host.innerHTML='<div class="k">任务中心（ETKN 原生任务 · 按工具箱分类）</div>'+
+    host.innerHTML='<div class="k">任务中心（OSM 原生任务 · 按工具箱分类）</div>'+
       '<div class="sub" style="margin-bottom:2px">点分类名展开／收起'+
       (TC_SRC?('　·　目录：'+TC_SRC):'')+'</div>'+
       TASK_CATALOG.map((c,ci)=>'<div class="tcat'+(TC_OPEN.has(c.key)?' open':'')+'" data-ck="'+c.key+'">'+
@@ -1197,7 +1220,7 @@ function renderTaskCenter(){
     host.querySelectorAll('button[data-tc]').forEach(btn=>{
       btn.addEventListener('click',()=>{
         let t=null; TASK_CATALOG.forEach(c=>c.tasks.forEach(x=>{if(x.key===btn.dataset.tc)t=x;})); if(!t)return;
-        mOpen(t.title, t.desc+'<br><br>提交后任务进入 ETKN 队列，可随时在 ETKN 任务中心取消。',
+        mOpen(t.title, t.desc+'<br><br>提交后任务进入 OSM 队列，可随时在 OSM 任务中心取消。',
               ()=>runTask(t.key,[btn.id],'提交中…',t.title));
       });
     });
@@ -1208,7 +1231,7 @@ async function loadTaskCatalog(){
     const r=await fetch('/api/task-catalog',{cache:'no-store'});
     const d=await r.json();
     if(d && Array.isArray(d.categories) && d.categories.length){
-      TC_SRC=((d.source&&d.source.from==='etkn')?'启动时已跟随 ETKN':((d.source&&d.source.from==='cache')?'ETKN 暂不可达，沿用缓存':'静态白名单'));
+      TC_SRC=((d.source&&d.source.from==='etkn')?'启动时已跟随 ETKN':((d.source&&d.source.from==='cache')?'OSM 暂不可达，沿用缓存':'静态白名单'));
       TASK_CATALOG.length=0; d.categories.forEach(c=>TASK_CATALOG.push(c));
       renderTaskCenter();
     }
@@ -1226,7 +1249,7 @@ async function runTask(key, btnIds, busyText, resetText){
       setTimeout(refresh,1500);
     }else{
       const msg=(b.msg)||(b.error)||(b.etkn_body&&(b.etkn_body.detail||b.etkn_body.error))||JSON.stringify(b.etkn_body||b);
-      toast('ETKN 返回（状态 '+b.etkn_status+'）：'+String(msg).slice(0,120),'bad');
+      toast('OSM 返回（状态 '+b.etkn_status+'）：'+String(msg).slice(0,120),'bad');
     }
   }catch(e){toast('请求失败：'+String(e).slice(0,80),'bad');}
   btnIds.forEach(id=>{const b=document.getElementById(id);if(b){b.disabled=false;b.textContent=resetText;}});
@@ -1414,6 +1437,17 @@ async function cfgLoad(){
     document.getElementById('cfgQSlots').value=d.qb_slots??10;
     document.getElementById('cfgQIv').value=d.qb_interval_min??5;
     qbStatRender(d.qb_state||null);
+    document.getElementById('cfgPOn').checked=!!d.patrol_enabled;
+    document.getElementById('cfgPIv').value=d.patrol_interval_min??15;
+    document.getElementById('cfgPBatch').value=d.patrol_batch_limit??2;
+    document.getElementById('cfgPMin').value=d.patrol_min_size_mb??100;
+    document.getElementById('cfgPTag').value=d.patrol_tag||'osm';
+    document.getElementById('cfgPDel').checked=d.patrol_del_after_ingest!==false;
+    document.getElementById('cfgPSrc').value=d.patrol_src_root||'/media3/qb';
+    document.getElementById('cfgPMnt').value=d.patrol_mount_root||'/cloud115';
+    document.getElementById('cfgPStage').value=d.patrol_stage_dir||'/媒体库-OSM/待整理目录';
+    document.getElementById('cfgPTmp').value=d.patrol_tmp_dir||'/OSM临时目录';
+    patrolStatRender(d.patrol_state||null);
     document.getElementById('cfgFeedSettle').value=d.feed_settle_seconds??300;
     document.getElementById('cfgDstGuard').checked=d.dst_guard_enabled!==false;
     document.getElementById('cfgFeedDelay').value=d.feed_trigger_delay??10;
@@ -1525,6 +1559,16 @@ async function cfgSave(){
         qb_pass:document.getElementById('cfgQPass').value||undefined,
         qb_slots:Math.max(1,Math.min(200,+document.getElementById('cfgQSlots').value||10)),
         qb_interval_min:Math.max(1,Math.min(1440,+document.getElementById('cfgQIv').value||5)),
+        patrol_enabled:document.getElementById('cfgPOn').checked,
+        patrol_interval_min:Math.max(0,Math.min(1440,+document.getElementById('cfgPIv').value||0)),
+        patrol_batch_limit:Math.max(1,Math.min(20,+document.getElementById('cfgPBatch').value||2)),
+        patrol_min_size_mb:Math.max(0,+document.getElementById('cfgPMin').value||0),
+        patrol_tag:document.getElementById('cfgPTag').value.trim(),
+        patrol_del_after_ingest:document.getElementById('cfgPDel').checked,
+        patrol_src_root:document.getElementById('cfgPSrc').value.trim(),
+        patrol_mount_root:document.getElementById('cfgPMnt').value.trim(),
+        patrol_stage_dir:document.getElementById('cfgPStage').value.trim(),
+        patrol_tmp_dir:document.getElementById('cfgPTmp').value.trim(),
         feed_settle_seconds:+document.getElementById('cfgFeedSettle').value||0,
         dst_guard_enabled:document.getElementById('cfgDstGuard').checked,
         feed_trigger_delay:Math.max(0,+document.getElementById('cfgFeedDelay').value||0),
@@ -1695,7 +1739,7 @@ async function cfgLoadSpeed(){
   try{
     const b=await (await fetch('/api/speed-history',{cache:'no-store'})).json();
     const rows=(b.items||[]);
-    // v2.9.2：未手动测速时，测速结果卡先显示当前口径（跟随 ETKN 的哪个代理）
+    // v2.9.2：未手动测速时，测速结果卡先显示当前口径（跟随 OSM 的哪个代理）
     const _net=(b.etkn_net&&b.etkn_net.src)?`<div class="sub">口径：${esc(b.etkn_net.src)}${spDeps(b.etkn_deps)}</div>`:'';
     // v2.9.2.11：卡里优先回填「最近一轮」的结果（首屏不再空白）；没有历史才退回只显示口径
     const _fill=rows.length?spRoundHtml(rows[0],b.etkn_net,b.etkn_deps):_net;
@@ -1716,10 +1760,10 @@ async function cfgLoadSpeed(){
 }
 /* v2.9.6：通知渠道状态（后端 /api/status 的 notify 字段）——页头徽标 + 系统状态明细行。
    纯展示，不发请求；数据来自后端对设置项的静态判断 + 最近一次企微发送结果回显。 */
-let ETKN_SITE='';                     // ETKN 站点根地址（/api/meta 下发；空=未配置）
-let ETKN_WEB='';                      // ETKN web 客户端地址（含 #/；1.4.3 起前端在 /web/）
+let ETKN_SITE='';                     // OSM 站点根地址（/api/meta 下发；空=未配置）
+let ETKN_WEB='';                      // OSM web 客户端地址（含 #/；1.4.3 起前端在 /web/）
 function openEtknSite(){
-  if(!ETKN_WEB){toast('未配置 ETKN 站点地址（.env 里设 ETKN_SITE_URL 或 ETKN_WEB_URL）','bad');return;}
+  if(!ETKN_WEB){toast('未配置 OSM 站点地址（.env 里设 OSM_SITE_URL 或 OSM_WEB_URL）','bad');return;}
   window.open(ETKN_WEB,'_blank');
 }
 function notifyText(nt){
@@ -1765,7 +1809,7 @@ async function refresh(){
       POLL=Math.max(m.poll_interval||2,1); metaLoaded=true;
       scheduleNext();   // v2.9.1 Bug C：真实轮询间隔到手立即重挂，首轮不等旧间隔
       if(m.version)document.getElementById('roTag').textContent=m.version;  // v2.8.1：版本号跟随 /api/meta
-      if(m.etkn_site)ETKN_SITE=m.etkn_site;   // v2.9.6：ETKN 原站地址（「打开 ETKN 原站」按钮用）
+      if(m.etkn_site)ETKN_SITE=m.etkn_site;   // v2.9.6：OSM 原站地址（「打开 OSM 原站」按钮用）
       if(m.etkn_web)ETKN_WEB=m.etkn_web;      // 1.4.3 起按钮开 /web/#/ 前端
     }
     const r=await fetch('/api/status',{cache:'no-store'});
@@ -2012,11 +2056,13 @@ setInterval(async()=>{try{
   const el=document.getElementById('xferStat');
   const qel=document.getElementById('qbStat');
   const mel=document.getElementById('mxferStat');
-  if(!(el&&el.offsetParent)&&!(qel&&qel.offsetParent)&&!(mel&&mel.offsetParent))return;
+  const pel=document.getElementById('patrolStat');
+  if(!(el&&el.offsetParent)&&!(qel&&qel.offsetParent)&&!(mel&&mel.offsetParent)&&!(pel&&pel.offsetParent))return;
   const d=await (await fetch('/api/settings',{cache:'no-store'})).json();
   if(el&&el.offsetParent)xferStatRender(d.xfer_state||null);
   if(qel&&qel.offsetParent)qbStatRender(d.qb_state||null);
   if(mel&&mel.offsetParent)mxferStatRender(d.mxfer_state||null);
+  if(pel&&pel.offsetParent)patrolStatRender(d.patrol_state||null);
 }catch(e){}},60000);
 /* v3.19.0 qB 队列轮换：状态行 + 立即轮换 */
 function qbStatRender(t){
@@ -2044,6 +2090,43 @@ async function qbRunNow(){
     else toast(d.err||'无法执行','bad');
   }catch(e){toast('请求失败：'+String(e).slice(0,50),'bad');}
   finally{if(b){b.disabled=false;b.textContent='立即轮换一次';}}
+}
+/* v3.25.0 巡逻转移：状态行 + 立即巡逻 */
+function patrolStatRender(t){
+  const el=document.getElementById('patrolStat');if(!el)return;
+  if(!t){el.textContent='—';return;}
+  const map={ok:'有搬运',idle:'无待搬',busy:'上一轮还在跑',error:'失败（见推送）',off:'开关未关'};
+  const parts=[];
+  if(t.running)parts.push('⏳ 正在巡逻');
+  else if(t.enabled===false)parts.push('巡逻开关已关闭');
+  else if(t.interval_min>0&&t.next_ts)parts.push('下一轮 '+_fmtTs(t.next_ts));
+  else parts.push('未开启定时');
+  if(t.last_ts)parts.push('上次 '+_fmtTs(t.last_ts)+' · '+(map[t.last_status]||t.last_status||'—'));
+  const c=t.last_counts||{};
+  if(c.staged!==undefined||c.deleted!==undefined){
+    const seg=[];
+    if(c.staged)seg.push('搬入 '+c.staged+' 项/'+((c.bytes||0)/1073741824).toFixed(1)+'G');
+    if(c.deleted)seg.push('删种 '+c.deleted);
+    if(c.skip)seg.push('跳过 '+c.skip);
+    if(c.stuck)seg.push('滞留 '+c.stuck);
+    if(c.err)seg.push('错误 '+c.err);
+    if(seg.length)parts.push(seg.join('｜'));
+  }
+  if(t.last_item)parts.push((t.last_progress?t.last_progress+' ':'')+String(t.last_item).slice(0,60));
+  if(t.last_organize)parts.push('整理 '+t.last_organize);
+  if(t.last_error)parts.push('错误：'+String(t.last_error).slice(0,60));
+  el.textContent=parts.join('｜');
+}
+async function patrolRun(){
+  const b=document.getElementById('btnPatrol1');
+  if(b){b.disabled=true;b.textContent='已提交…';}
+  try{
+    const r=await fetch('/api/patrol-run',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const d=await r.json();
+    if(d.ok){toast(d.msg||'已开始巡逻转移','ok');setTimeout(cfgLoad,5000);}
+    else toast(d.err||'无法执行','bad');
+  }catch(e){toast('请求失败：'+String(e).slice(0,50),'bad');}
+  finally{if(b){b.disabled=false;b.textContent='立即巡逻转移';}}
 }
 async function xferRunNow(){
   const b=document.getElementById('btnXferRun');

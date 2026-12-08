@@ -1,8 +1,9 @@
+name: osm-monitor
 services:
-  etkn-monitor:
+  osm-monitor:
     build: .                  # 本地构建（Dockerfile 里装 sshpass + openssh-client，供 hosts 巡检 SSH 用）
-    image: etkn-monitor:latest
-    container_name: etkn-monitor
+    image: osm-monitor:latest
+    container_name: osm-monitor
     restart: unless-stopped
     working_dir: /app
     command: python -u monitor.py
@@ -15,27 +16,35 @@ services:
       - MONITOR_PORT=${MONITOR_PORT:-8620}
       # 设置持久化目录（宿主机仓库内 data/，容器重建不丢配置）
       - SETTINGS_PATH=/app/data/settings.json
+      # 2026-12-04：快轮询原 2 秒一次，每次都打 OSM /api/workflows（服务端单次写 24MB 临时文件），
+      # 36 次/分钟 → 约 860MB/分钟临时文件进页缓存，把 etkn-db 的 cgroup 顶满被 OOM 杀。
+      # 降到 15 秒：队列显示仍够快，DB 压力降到 1/7。
+      - FAST_INTERVAL=${FAST_INTERVAL:-15}
       # 其它可选变量写在 .env 里，见 .env.example
     ports:
       - "${MONITOR_PORT:-8620}:${MONITOR_PORT:-8620}"
     volumes:
       - ./:/app:ro
       - ./data:/app/data
-      - /vol1/1000/docker/etkn/mem-trend.log:/app/data/mem-trend.log:ro  # 内存趋势日志（只读）
-      # 注：自动喂料走 CloudDrive2 的 WebDAV 接口（面板【喂料】里配），不依赖本地挂载，
-      #     所以这里不再挂 cloud115。
+      - /vol1/1000/docker/osm/mem-trend.log:/app/data/mem-trend.log:ro  # 内存趋势日志（只读）
+      # v3.25.0 巡逻转移：qB 下载目录（源，只读）+ 115 CloudFS 挂载（落点，读写，直接写=自动上传）
+      - /vol3/1000/media3:/media3:ro
+      - /vol1/1000/CloudNAS/CloudDrive/115:/cloud115:rw
+      # 注：115 的列目录/移动/删除走 CloudDrive2 的 API（gRPC，设置页【CD2】里配地址+令牌），
+      #     WebDAV 仅作回退；都不依赖本地挂载，所以这里不再挂 cloud115。
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${MONITOR_PORT:-8620}/api/meta >/dev/null 2>&1 || exit 1"]
       interval: 60s
       timeout: 10s
       retries: 3
       start_period: 20s
+
   # em 只读统计侧车（v3.24.2）：直连 etkn-db 读 organize.records，
   # 给「本批入库」提供 新增/洗版替换/失败/未识别 的精确口径。
   pgq:
     build: ./pgq
-    image: em-pgq:latest
-    container_name: em-pgq
+    image: osm-pgq:latest
+    container_name: osm-pgq
     restart: unless-stopped
     environment:
       - DB_HOST=db
@@ -59,4 +68,4 @@ services:
 networks:
   etkn-net:
     external: true
-    name: ${ETKN_NET:-etkn_etkn-net}
+    name: osm_etkn-net
