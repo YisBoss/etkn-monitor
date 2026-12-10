@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-etkn-monitor v3.27.0 —— OSM 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
+etkn-monitor v3.24.1 —— OSM 监控服务（轮询+测速+重试+手动整理+异常明细+双速快照
                         +设置页+飞书Webhook/企业微信应用 双通道告警中心）
 配置全部走环境变量（零密钥，仓库内不含任何私有地址/域名）：
   ETKN_BASE_URL     OSM 地址        默认 http://127.0.0.1:8097
@@ -115,7 +115,7 @@ if not ETKN_WEB_URL and ETKN_SITE_URL:
 
 # 版本号（唯一真源）：发版由 scripts/em_release.py 自动同步到本常量、界面版本与 README 标题，
 # 不要在别处再写死版本串 —— 以前散落多处，发版时漏改就会「界面/接口报的版本对不上」。
-VERSION = 'v3.27.0'
+VERSION = 'v3.27.1'
 
 CARD_LINKS_DEFAULT = []   # v2.7（六）：卡片按钮可配置，全新安装默认空，部署者在设置页自增
 USERNAME = _env('USERNAME')
@@ -4574,7 +4574,7 @@ def _patrol_items_brief(limit: int = 8) -> list:
     for v in (st.get('items') or {}).values():
         if not isinstance(v, dict):
             continue
-        if v.get('status') not in ('copying', 'staged', 'error', 'del_fail', 'stuck'):
+        if v.get('status') not in ('copying', 'staged', 'wait', 'error', 'del_fail', 'stuck'):
             continue
         rows.append({'name': (v.get('name') or '')[:60], 'status': v.get('status'),
                      'size_gb': round((int(v.get('size') or 0)) / 1073741824.0, 2),
@@ -4630,6 +4630,7 @@ def _patrol_once(force: bool = False) -> str:
         if not isinstance(tor, list):
             raise RuntimeError('qB 种子列表读取失败')
         by = {(t.get('hash') or '').lower(): t for t in tor}
+        live_hashes = by
         counts = {'staged': 0, 'deleted': 0, 'bytes': 0, 'skip': 0, 'stuck': 0, 'err': 0}
         # 待整理目录的权威清单（CD2 云侧，不受 FUSE 缓存过期影响）：判断「整理是否已把文件挪走」
         cli = _cd2_api()
@@ -4692,7 +4693,7 @@ def _patrol_once(force: bool = False) -> str:
             _prev = items.get(h)
             if isinstance(_prev, dict):
                 # 已搬/搬中/已入库的不重复搬；上一轮失败的 30 分钟后允许重试
-                if _prev.get('status') != 'error':
+                if _prev.get('status') not in ('error', 'wait'):
                     continue
                 _t0 = str(_prev.get('started_at') or '')
                 try:
@@ -4740,8 +4741,9 @@ def _patrol_once(force: bool = False) -> str:
                 os.makedirs(os.path.dirname(tmpbox) or c['root'], exist_ok=True)
                 _patrol_copy(cp, tmpbox)
                 got = _patrol_du(tmpbox)
-                if got <= 0 or abs(got - size) > max(65536, int(size * 0.005)):
-                    raise RuntimeError('拷贝体积不符：本地 %d / 种子 %d' % (got, size))
+                # 只拦「本地缺数据」：本地比种子大是夹里多出 nfo/sample/字幕等，不算错
+                if got <= 0 or got < size - max(65536, int(size * 0.005)):
+                    raise RuntimeError('拷贝体积不足：本地 %d / 种子 %d' % (got, size))
                 if cli is None:
                     raise RuntimeError('CD2 API 未就绪，无法把文件挪进待整理目录')
                 # 注意：CD2 gRPC 的路径是网盘命名空间（含盘名 115），不是 115 根相对路径
@@ -4789,6 +4791,18 @@ def _patrol_once(force: bool = False) -> str:
             if it.get('status') in ('ingested', 'lost', 'stuck', 'del_fail') and \
                     float(it.get('staged_at') or 0) < cutoff:
                 items.pop(h, None)
+                continue
+            # 失败记录分流：种子没了 → lost；种子还在但没下完 → wait（下完自动重来）；否则保留 error 供排查
+            if it.get('status') in ('error', 'del_fail'):
+                _lt = live_hashes.get(h)
+                if _lt is None:
+                    it['status'] = 'lost'
+                    it['lost_at'] = _patrol_now()
+                    print('[patrol] 失败记录转归档（qB 已无该种）：%s' % it.get('name'), flush=True)
+                elif float(_lt.get('progress') or 0) < 0.999:
+                    it['status'] = 'wait'
+                    print('[patrol] 失败记录转等待（种子未下完，%.1f%%）：%s'
+                          % (float(_lt.get('progress') or 0) * 100, it.get('name')), flush=True)
         _patrol_save(st)
 
         _patrol_state['last_counts'] = counts
